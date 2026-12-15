@@ -1,5 +1,6 @@
 module server
 
+import modules.testkit.io { TempDir }
 import modules.testkit.protocol { SymbolModel, DocumentMethod }
 import os
 import modules.host { Toolchain }
@@ -182,9 +183,10 @@ fn test_peer_becomes_a_caller_through_a_new_alias() {
 }
 
 fn test_multi_root_references_preserve_contextual_imports_in_a_shared_module() {
-	root := os.join_path(os.temp_dir(), 'vpls-contexts-${os.getpid()}')
-	defer { os.rmdir_all(root) or { panic(err) } }
+	root := TempDir.create('contexts')!
+	defer { root.remove() }
 	shared := root + '/shared'
+	shared_uri := root.uri() + '/shared/item.v'
 	os.mkdir_all(shared)!
 	contract := 'module shared\nimport dep\npub fn use(x dep.Item) {}'
 	os.write_file(shared + '/item.v', contract)!
@@ -203,10 +205,10 @@ fn test_multi_root_references_preserve_contextual_imports_in_a_shared_module() {
 	session.documents.folders = folders.map(LocalPath(it).workspace_root()!)
 	assert SymbolModel.search(mut session, 'Item')!.len == 2
 	for folder in folders {
-		uri := 'file://' + folder + '/dep/item.v'
+		uri := LocalPath.uri(folder + '/dep/item.v')!
 		result := references.at(mut session, uri, Position{1, 12})
 		hits := (result.outcome as Payload).decode[[]lsp.Location]()!
-		expected := [uri, 'file://' + shared + '/item.v']
+		expected := [uri, shared_uri]
 		assert hits.map(it.uri) == expected.sorted()
 		response := rename_in_workspace(mut session, uri, Position{1, 12}, 'Record')
 		failure := response.outcome as RemoteError
@@ -214,11 +216,11 @@ fn test_multi_root_references_preserve_contextual_imports_in_a_shared_module() {
 		assert failure.message.contains('workspace contexts')
 	}
 
-	uri := 'file://' + folders[0] + '/main.v'
+	uri := LocalPath.uri(folders[0] + '/main.v')!
 	result := rename_in_workspace(mut session, uri, Position{1, 17}, 'visit')
 	edit := (result.outcome as Payload).decode[lsp.WorkspaceEdit]()!
-	mut files := folders.map('file://' + it + '/main.v')
-	files << 'file://' + shared + '/item.v'
+	mut files := folders.map(LocalPath.uri(it + '/main.v')!)
+	files << shared_uri
 	assert edit.changes?.keys().sorted() == files.sorted()
 	for file in files {
 		ranges := edit.changes?[file]
@@ -318,10 +320,10 @@ fn test_private_method_in_a_template_instantiated_by_its_consumer() {
 }
 
 fn test_rename_resolves_each_test_in_its_own_module() {
-	root := os.join_path(os.temp_dir(), 'vpls-tests-${os.getpid()}')
+	root := TempDir.create('tests')!
+	defer { root.remove() }
 	base := root + '/lib/dep/'
 	os.mkdir_all(base)!
-	defer { os.rmdir_all(root) or { panic(err) } }
 	os.write_file(root + '/v.mod', 'Module {}')!
 	decl := 'module dep\npub fn read() {}'
 	os.write_file(base + 'item.v', decl)!
@@ -336,7 +338,7 @@ fn test_rename_resolves_each_test_in_its_own_module() {
 	mut session := Session.new(&Store{}, provider)
 	session.state = .running
 	session.documents.folders = [LocalPath(root).workspace_root()!]
-	uri := 'file://' + base
+	uri := LocalPath.uri(base)!
 	caller := uri + 'public_test.v'
 	source := uri + 'item.v'
 	expected := [source, uri + 'private_test.v', caller].sorted()

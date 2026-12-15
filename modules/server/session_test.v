@@ -1,5 +1,6 @@
 module server
 
+import v.vmod
 import modules.testkit.protocol
 import modules.rpc {
 	Codec,
@@ -28,8 +29,10 @@ fn test_lifecycle_and_id_preservation() {
 	assert response.outcome is Payload
 	result := response.outcome as Payload
 	initialized := result.decode[InitializeResult]()!
+	manifest := vmod.decode(@VMOD_FILE)!
+	assert initialized.server_info.name == manifest.name
+	assert initialized.server_info.version == manifest.version
 	assert initialized.capabilities.colors
-	assert initialized.server_info.name == 'vpls'
 	assert !initialized.capabilities.formatting
 	assert !initialized.capabilities.text_document_sync.save_edits
 	assert initialized.capabilities.range_formatting == none

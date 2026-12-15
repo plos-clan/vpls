@@ -59,6 +59,11 @@ To select a specific V compiler, run `make V=/path/to/v`.
 - `make fmt` — Format V sources in place
 - `make clean` — Remove the entire `build/` directory
 
+## Contributing
+
+Pull requests are currently closed on this repository.
+Bug reports, minimal reproducers, and feedback via GitHub Issues are very welcome.
+
 ## License
 
 vpls and its VS Code extension are licensed under the [MIT License](LICENSE).
