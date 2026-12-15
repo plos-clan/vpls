@@ -37,6 +37,23 @@ fn test_replacement_shares_unaffected_storage_and_keeps_old_tree() {
 	assert after.len() == before.len()
 }
 
+fn test_segment_merge_preserves_shared_views_and_offsets() {
+	prefix := names_tree(1, 1).primary
+	suffix := names_tree(2, 1).primary
+	mut parts := [prefix]
+	suffix.slice(1, 3, mut parts)
+	prior := unsafe { parts[..] }
+	assert prior.data == parts.data
+	suffix.slice(3, 5, mut parts)
+	assert parts.len == 2
+	assert parts[0] == prefix
+	assert parts[1].offset == prefix.end
+	assert parts[1].begin == 1
+	assert parts[1].end == 5
+	assert prior[1].end == 3
+	assert prior[1].shared(parts[1])
+}
+
 fn test_appended_tokens_coalesce_without_copying_the_declaration_prefix() {
 	mut tree := names_tree(1000, 1)
 	before := tree

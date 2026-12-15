@@ -97,17 +97,12 @@ fn (t PieceText) splice(from EditPoint, to EditPoint, text Source) EditBuffer {
 	if left.first < start.row {
 		parts << Piece{left.source, left.first, start.row}
 	}
-	if count > 0 {
-		piece := Piece{snapshot, 0, count}
-		parts << coalesce(mut parts, piece)
-	}
+	if count > 0 { coalesce(mut parts, Piece{snapshot, 0, count}) }
 	if to.row + 1 < right.last {
 		piece := Piece{right.source, to.row + 1, right.last}
-		parts << coalesce(mut parts, piece)
+		coalesce(mut parts, piece)
 	}
-	for part in t[to.slot + 1..] {
-		parts << coalesce(mut parts, part)
-	}
+	for part in t[to.slot + 1..] { coalesce(mut parts, part) }
 	return parts.bounded()
 }
 

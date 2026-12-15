@@ -99,7 +99,7 @@ fn (mut c Client) read(watch time.StopWatch) ! {
 	return error('server did not respond while stdin remained open')
 }
 
-fn (mut c Client) wait() !int {
+fn (mut c Client) expect_exit(code int) ! {
 	watch := time.new_stopwatch()
 	for c.process.is_alive() && watch.elapsed() < 3 * time.second {
 		time.sleep(time.millisecond)
@@ -108,14 +108,14 @@ fn (mut c Client) wait() !int {
 		return error('server did not exit')
 	}
 	c.process.wait()
-	return c.process.code
+	assert c.process.code == code
 }
 
 fn (mut c Client) shutdown() ! {
 	result := c.call('shutdown', '')!
 	assert result is json2.Null
 	c.send('{"jsonrpc":"2.0","method":"exit"}')
-	assert c.wait()! == 0
+	c.expect_exit(0)!
 }
 
 fn (mut c Client) close() {
@@ -450,7 +450,7 @@ fn test_stdio_spaced_envelopes_apply_notifications_and_requests() {
 	assert second.len == 1 && second[0].name == 'second'
 	client.call('shutdown', '')!
 	client.send('{ "jsonrpc": "2.0", "method": "exit" }')
-	assert client.wait()! == 0
+	client.expect_exit(0)!
 }
 
 fn test_repository_sources_have_no_syntax_diagnostics() {
@@ -616,7 +616,7 @@ fn test_stdio_interactive_lifecycle() {
 	assert shutdown['id']! as string == ''
 	assert shutdown['result']! is json2.Null
 	client.send('{"jsonrpc":"2.0","method":"exit"}')
-	assert client.wait()! == 0
+	client.expect_exit(0)!
 	assert client.process.stderr_slurp() == ''
 	assert client.pending == ''
 }
@@ -853,7 +853,7 @@ fn test_exit_without_shutdown_is_unsuccessful() {
 	mut client := Client.start()
 	defer { client.close() }
 	client.send('{"jsonrpc":"2.0","method":"exit"}')
-	assert client.wait()! == 1
+	client.expect_exit(1)!
 	assert client.process.stdout_slurp() == ''
 }
 

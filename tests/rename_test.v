@@ -6,18 +6,18 @@ import json2
 import modules.lsp { PrepareRenameResult, WorkspaceEdit }
 import modules.project { Module }
 import modules.rpc { Id, Payload, RemoteError, Request, Response }
-import modules.testkit.protocol { Client }
+import modules.testkit.protocol
 import modules.text { EditBuffer, Edit, Encoding }
 import modules.vfs { FileId }
 
-fn rename_client(encoding string) !&Client {
+fn rename_client(encoding string) !&protocol.Client {
 	capabilities := '{"general":{"positionEncodings":["${encoding}"]},' +
 		'"workspace":{"workspaceEdit":{"documentChanges":true}}}'
-	return Client.initialize(capabilities)
+	return protocol.Client.initialize(capabilities)
 }
 
-fn rename_at(mut client Client, method string, point string,
-	name string) !Response {
+fn rename_at(mut client protocol.Client, method string,
+	point string, name string) !Response {
 	params := '{"textDocument":{"uri":"untitled:rename"},' +
 		'"position":${point},"newName":${json2.encode(name)}}'
 	return client.request(method, params)
@@ -121,7 +121,7 @@ fn test_rename_revalidates_edits_close_reopen_and_lost_synchronization() {
 }
 
 fn test_rename_validates_capabilities_parameters_and_lifecycle() {
-	mut basic := Client.initialize('{}')!
+	mut basic := protocol.Client.initialize('{}')!
 	basic.store.open('untitled:rename', 1, 'fn f(x int) { x }')!
 	point := '{"line":0,"character":5}'
 	simple := rename_at(mut basic, 'textDocument/rename', point,
@@ -275,7 +275,7 @@ fn test_cross_file_rename_refreshes_closed_targets_before_retry() {
 	os.write_file(path, source)!
 	url := urllib.URL{ scheme: 'file', path: root }
 	uri := url.str()
-	mut client := Client.workspace(uri)!
+	mut client := protocol.Client.workspace(uri)!
 	params := '{"textDocument":{"uri":"${uri}/main.v"},' +
 		'"position":{"line":0,"character":12},"newName":"updated"}'
 	method := 'textDocument/rename'

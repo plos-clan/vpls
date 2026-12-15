@@ -106,16 +106,13 @@ fn (s &Segment) append_entries(mut output Packed) {
 }
 
 fn (s &Segment) append(mut segments []Segment) {
-	if s.begin == s.end {
-		return
-	}
-	next := coalesce(mut segments, *s)
+	if s.begin == s.end { return }
 	mut offset := 0
 	if segments.len > 0 {
-		last := segments[segments.len - 1]
-		offset = last.offset + last.end - last.begin
+		last := segments.last()
+		offset = last.offset + (last.end - last.begin)
 	}
-	segments << Segment{ ...next, offset: offset }
+	coalesce(mut segments, Segment{ ...s, offset: offset })
 }
 
 fn (s Segment) join(other Segment) ?Segment {

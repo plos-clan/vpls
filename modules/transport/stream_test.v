@@ -1,6 +1,6 @@
 module transport
 
-import modules.testkit.io as iokit { Buffer }
+import modules.testkit.streams { Buffer }
 import io { Reader, Writer }
 
 fn test_fragmentation_and_coalescing() {

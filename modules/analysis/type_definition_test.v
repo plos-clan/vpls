@@ -163,14 +163,15 @@ fn test_type_definition_respects_shadowing_ambiguity_and_recovery() {
 
 fn test_navigation_at_declaration_names_does_not_bind_following_bodies() {
 	content := 'struct Row {}\nfn make(x Row) Row { return x }'
-	project, file := ProjectModel.single(content)!
-	source := project.source(file)?
+	model, file := ProjectModel.single(content)!
+	source := model.source(file)?
 	row := content.index('Row')?
 	function := content.index('make')?
-	assert project.hover(file, row)?.signature == 'struct Row {}'
-	assert project.type_definition(file, row)? == project.definition(file, row)?
-	assert project.type_definition(file, function) == none
-	references := project.references(file, function)
+	assert model.hover(file, row)?.signature == 'struct Row {}'
+	decl := model.definition(file, row)?
+	assert model.type_definition(file, row)? == decl
+	assert model.type_definition(file, function) == none
+	references := model.references(file, function)
 	assert references.items.len == 1
 	assert references.items[0].range.start == function
 	for _, entry in source.queries.slots {
@@ -340,8 +341,8 @@ fn test_call_evidence_and_receiver_patterns_produce_concrete_types() {
 		'unsupported := id(callee + callee)',
 		'}',
 	].join('\n')
-	project, file := ProjectModel.single(content)!
-	hints := project.inlay_hints(file, Span{0, content.len})!
+	model, file := ProjectModel.single(content)!
+	hints := model.inlay_hints(file, Span{0, content.len})!
 	mut labels := map[int]string{}
 	for hint in hints {
 		if hint is InferredType { labels[hint.offset] = hint.label }
@@ -362,18 +363,18 @@ fn test_call_evidence_and_receiver_patterns_produce_concrete_types() {
 		offset := content.index(name + ' :=')? + name.len
 		assert labels[offset] == typ, name
 		window := Span{offset, offset + 1}
-		point := project.inlay_hints(file, window)!
+		point := model.inlay_hints(file, window)!
 		assert point.len == 1 && point[0].label == typ, name
 		before := Span{offset - 1, offset}
-		assert project.inlay_hints(file, before)!.len == 0
+		assert model.inlay_hints(file, before)!.len == 0
 	}
-	source := project.source(file)?
+	source := model.source(file)?
 	member := content.index('box.pick')? + 'box.'.len
-	selector := source.completion(member, project.world.control)?
+	selector := source.completion(member, model.world.control)?
 	source_box := content.index('return b.value')? + 'return b.'.len
-	field := project.definition(file, source_box)?.target.selection
+	field := model.definition(file, source_box)?.target.selection
 	assert field.start == content.index('value T')?
-	names := selector.complete(project, 8)!.candidates.map(it.name)
+	names := selector.complete(model, 8)!.candidates.map(it.name)
 	assert names == ['get', 'pick', 'value']
 	for name in ['mixed', 'unsupported', 'named', 'extra'] {
 		offset := content.index(name + ' :=')? + name.len
@@ -399,14 +400,15 @@ fn test_promoted_methods_and_partially_known_receivers() {
 		'u := c.pick()\nuse(u.value)',
 		'}',
 	].join('\n')
-	project, file := ProjectModel.single(content)!
+	model, file := ProjectModel.single(content)!
 	target := content.index('value int')?
 	for name in ['x.value', 'y.value', 'z.value'] {
 		point := content.index(name)? + 2
-		assert project.definition(file, point)?.target.selection.start == target
+		link := model.definition(file, point)?
+		assert link.target.selection.start == target
 	}
 	unknown := content.index('u.value')? + 2
-	assert project.definition(file, unknown) == none
+	assert model.definition(file, unknown) == none
 }
 
 fn test_constraints_follow_the_dependency_snapshot() {
@@ -495,8 +497,8 @@ fn test_interface_constraints_verify_inherited_signatures() {
 		'receiver := use(c)',
 		'}',
 	].join('\n')
-	project, file := ProjectModel.single(source)!
-	hints := project.inlay_hints(file, Span{0, source.len})!
+	model, file := ProjectModel.single(source)!
+	hints := model.inlay_hints(file, Span{0, source.len})!
 	mut labels := map[int]string{}
 	for hint in hints {
 		if hint is InferredType { labels[hint.offset] = hint.label }
@@ -549,19 +551,19 @@ fn test_interface_signatures_preserve_modes_arity_and_type_arguments() {
 		'bad := limited(wrong).read()\nuse(bad.value)',
 		'}',
 	].join('\n')
-	project, file := ProjectModel.single(content)!
+	model, file := ProjectModel.single(content)!
 	method := content.index('apply(mut')?
-	query := project.implementation_at(file, method)?
-	implementations := query.offsets(project)!
+	query := model.implementation_at(file, method)?
+	implementations := query.offsets(model)!
 	expected := content.index('fn (g Good) apply')? + 'fn (g Good) '.len
 	assert implementations == [expected]
 	for use in ['first.value', 'second.value'] {
 		member := content.index(use)? + use.index('.')? + 1
-		link := project.definition(file, member)?
+		link := model.definition(file, member)?
 		assert link.target.selection.start == content.index('value int')?
 	}
 	bad := content.index('bad.value')? + 'bad.'.len
-	assert project.definition(file, bad) == none
+	assert model.definition(file, bad) == none
 }
 
 fn test_grouped_interface_fields_and_promoted_interface_methods() {
@@ -592,15 +594,15 @@ fn test_interface_fields_preserve_keyword_spelling() {
 		'struct First { type int }',
 		'struct Second { @type int }',
 	].join('\n')
-	project, file := ProjectModel.single(content)!
+	model, file := ProjectModel.single(content)!
 	expected := {
 		'Plain':   'First'
 		'Escaped': 'Second'
 	}
 	for name, target in expected {
 		point := content.index(name)?
-		query := project.implementation_at(file, point)?
-		assert query.offsets(project)! == [content.index(target)?], name
+		query := model.implementation_at(file, point)?
+		assert query.offsets(model)! == [content.index(target)?], name
 	}
 }
 
