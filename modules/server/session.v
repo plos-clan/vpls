@@ -1,5 +1,6 @@
 module server
 
+import v.vmod
 import modules.analysis { File }
 import modules.formatting { DocumentFormatter }
 import modules.lsp {
@@ -248,13 +249,14 @@ fn (mut s Session) initialize(request Request) !Payload {
 		return Fault{.invalid_request, 'initialize is only allowed once'}
 	}
 	initialized := request.arguments[lsp.InitializeParams]()!
+	manifest := vmod.decode(@VMOD_FILE)!
 	capabilities := s.configure(initialized) or {
 		return Fault{.invalid_params, err.msg()}
 	}
 	s.action_options = capabilities.code_actions or { lsp.CodeActionOptions{} }
 	watch := initialized.capabilities.workspace.watched_files
 	s.watch_files = watch.dynamic_registration
-	info := lsp.ServerInfo{'vpls', '0.1.0'}
+	info := lsp.ServerInfo{manifest.name, manifest.version}
 	result := lsp.InitializeResult{capabilities, info}
 	s.state = .initializing
 	return Payload.from(result)

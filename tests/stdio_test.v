@@ -7,6 +7,7 @@ import strconv
 import time
 import modules.text { EditBuffer, Edit, Position, Range, Snapshot }
 import modules.rpc { Codec, Id, Notification, Payload, Request }
+import modules.testkit.io { TempDir }
 import modules.testkit.tokens { SemanticTokens }
 import modules.lsp {
 	CodeAction,
@@ -529,11 +530,11 @@ fn test_stdio_complete_repository_query_sequence() {
 }
 
 fn test_stdio_symlink_overlay_keeps_one_file_identity() {
-	directory := @VMODROOT + '/build/alias-sequence-${os.getpid()}'
+	directory := TempDir.create('alias')!
+	defer { directory.remove() }
 	real := directory + '/real'
 	alias := directory + '/linked'
-	os.mkdir_all(real)!
-	defer { os.rmdir_all(directory) or {} }
+	os.mkdir(real)!
 	os.write_file(real + '/v.mod', "Module { name: 'alias' }")!
 	os.write_file(real + '/main.v', 'fn disk() {}')!
 	os.symlink('main.v', real + '/alias.v')!
@@ -546,9 +547,13 @@ fn test_stdio_symlink_overlay_keeps_one_file_identity() {
 	mut client := Client.start()
 	defer { client.close() }
 	client.initialize_workspace([folder], 'utf-16')!
+	closed := DiagnosticFiles{}.pull(none, mut client)!
+	assert closed.keys() == [canonical]
 	content := 'fn unsaved() {}\nfn use() { unsaved() }'
 	opened := RepositoryDocument{ uri: uri, content: content }
 	opened.open(mut client)
+	overlay := DiagnosticFiles{}.pull(none, mut client)!
+	assert overlay.keys() == [uri]
 	params := '{"textDocument":{"uri":${json2.encode(uri)}},' +
 		'"position":{"line":1,"character":11},' +
 		'"context":{"includeDeclaration":true}}'
@@ -634,12 +639,12 @@ fn test_stdio_formats_the_open_snapshot_and_returns_applicable_edits() {
 	provider := caps['documentRangeFormattingProvider']!.as_map()
 	assert !provider['rangesSupport']!.bool()
 
-	name := 'vpls-formatting-${os.getpid()}.v'
-	path := os.join_path(os.temp_dir(), name)
+	root := TempDir.create('formatting')!
+	defer { root.remove() }
+	path := root + '/main.v'
 	disk := 'module disk\n'
 	os.write_file(path, disk)!
-	defer { os.rm(path) or {} }
-	uri := urllib.URL{ scheme: 'file', path: path }.str()
+	uri := root.uri() + '/main.v'
 	content := "module main\r\n\r\nconst greeting = '🌍'  + 'V'\r\n"
 	mut doc := RepositoryDocument{ uri: uri, content: content }
 	document := json2.encode(lsp.DocumentIdentifier{uri})
@@ -960,16 +965,16 @@ fn (mut files DiagnosticFiles) collect(report WorkspaceReport) {
 }
 
 fn test_stdio_workspace_pull_tracks_disk_overlays_and_removed_folders() {
-	root := os.join_path(os.temp_dir(), 'vpls-diagnostic-${os.getpid()}')
+	root := TempDir.create('diagnostic')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/app/dep')!
 	os.mkdir_all(root + '/extra')!
-	defer { os.rmdir_all(root) or {} }
 	program := "module main\nimport dep\nfn main() { dep.take('bad') }"
 	lib := 'module dep\npub fn take(arg int) int { return 1 }'
 	os.write_file(root + '/app/main.v', program)!
 	os.write_file(root + '/app/dep/lib.v', lib)!
 	os.write_file(root + '/extra/item.v', 'module extra\nfn unfinished() {')!
-	base := (urllib.URL{ scheme: 'file', path: root }).str()
+	base := root.uri()
 	app := WorkspaceFolder{base + '/app', 'app'}
 	extra := WorkspaceFolder{base + '/extra', 'extra'}
 	caller := app.uri + '/main.v'
@@ -982,7 +987,11 @@ fn test_stdio_workspace_pull_tracks_disk_overlays_and_removed_folders() {
 	token := Id('workspace "中"')
 	streamed := DiagnosticFiles{}.pull(token, mut client)!
 	assert streamed == first
-	assert first.len == 3
+	expected := [caller, doc.uri, retired]
+	assert first.len == expected.len
+	for uri in expected {
+		assert uri in first, uri
+	}
 	assert first[doc.uri].version == none
 	issues := first[caller].items?
 	assert issues.map(it.code) == ['semantic.type_mismatch']
@@ -1020,10 +1029,10 @@ fn test_stdio_workspace_pull_tracks_disk_overlays_and_removed_folders() {
 }
 
 fn test_stdio_push_rechecks_open_callers_after_dependency_changes() {
-	root := os.join_path(os.temp_dir(), 'vpls-publish-${os.getpid()}')
+	root := TempDir.create('publish')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/dep')!
-	defer { os.rmdir_all(root) or {} }
-	base := (urllib.URL{ scheme: 'file', path: root }).str()
+	base := root.uri()
 	source := "module main\nimport dep\nfn main() { dep.take('bad') }"
 	library := 'module dep\npub fn take(arg int) {}'
 	path := root + '/dep/lib.v'
@@ -1062,9 +1071,9 @@ fn test_stdio_push_rechecks_open_callers_after_dependency_changes() {
 	client.shutdown()!
 }
 
-fn create_shared_workspace(root string) !WorkspaceFolder {
+fn create_shared_workspace(root TempDir) !WorkspaceFolder {
 	os.mkdir_all(root + '/shared')!
-	base := (urllib.URL{ scheme: 'file', path: root }).str()
+	base := root.uri()
 	shared := 'module shared\nimport dep\npub fn use() { dep.take(1) }'
 	os.write_file(root + '/shared/api.v', shared)!
 	manifest := "Module { name: 'all' workspaces: ['int', 'string'] }"
@@ -1082,8 +1091,8 @@ fn create_shared_workspace(root string) !WorkspaceFolder {
 }
 
 fn test_stdio_failed_workspace_pull_reloads_all_contexts_on_retry() {
-	root := os.join_path(os.temp_dir(), 'vpls-diagnostic-retry-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('diagnostic-retry')!
+	defer { root.remove() }
 	folder := create_shared_workspace(root)!
 	mut client := Client.start()
 	defer { client.close() }
@@ -1104,8 +1113,8 @@ fn test_stdio_failed_workspace_pull_reloads_all_contexts_on_retry() {
 }
 
 fn test_stdio_shared_dependency_diagnostics_respect_build_contexts() {
-	root := os.join_path(os.temp_dir(), 'vpls-shared-diagnostic-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('shared-diagnostic')!
+	defer { root.remove() }
 	all := create_shared_workspace(root)!
 	base := all.uri
 	shared := os.read_file(root + '/shared/api.v')!
@@ -1339,8 +1348,8 @@ fn (f WorkspaceFixture) verify(mut client Client) ! {
 }
 
 fn test_stdio_folder_changes_preserve_overlays_and_reread_returning_files() {
-	root := os.join_path(os.temp_dir(), 'vpls folders #${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('folders #')!
+	defer { root.remove() }
 	one := WorkspaceFixture.create(root + '/one', 'First')!.folder
 	two := WorkspaceFixture.create(root + '/two', 'Second')!.folder
 	old_files := []string{len: 96, init: root + '/one/item_${index}.v'}
@@ -1538,13 +1547,11 @@ fn test_stdio_nested_document_keeps_navigation_and_workspace_scope() {
 }
 
 fn test_stdio_registers_watcher_and_refreshes_disk_symbols() {
-	root := os.join_path(os.temp_dir(), 'vpls-watch-${os.getpid()}')
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('watch')!
+	defer { root.remove() }
 	path := root + '/main.v'
 	os.write_file(path, 'struct Before {}')!
-	url := urllib.URL{ scheme: 'file', path: root }
-	uri := json2.encode(url.str())
+	uri := json2.encode(root.uri())
 	init := '{"jsonrpc":"2.0","id":1,"method":"initialize",' +
 		'"params":{"rootUri":${uri},"capabilities":{"workspace":' +
 		'{"didChangeWatchedFiles":{"dynamicRegistration":true}}}}}'
@@ -1570,10 +1577,10 @@ fn test_stdio_registers_watcher_and_refreshes_disk_symbols() {
 }
 
 fn test_stdio_unsaved_file_preserves_references_after_saving_and_closing() {
-	root := os.join_path(os.temp_dir(), 'vpls-unsaved-${os.getpid()} 中')
+	root := TempDir.create('unsaved 中')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/left')!
 	os.mkdir_all(root + '/right')!
-	defer { os.rmdir_all(root) or { panic(err) } }
 	os.write_file(root + '/v.mod', "Module { name: 'unsaved' }")!
 	library := 'module left\npub fn shared() int { return 1 }\n'
 	main_text := 'module main\nimport left as api\n' +
@@ -1584,8 +1591,7 @@ fn test_stdio_unsaved_file_preserves_references_after_saving_and_closing() {
 	os.write_file(root + '/right/library.v',
 		library.replace('module left', 'module right'))!
 	os.write_file(root + '/main.v', main_text)!
-	url := urllib.URL{ scheme: 'file', path: root }
-	uri := url.str()
+	uri := root.uri()
 	folder := lsp.WorkspaceFolder{uri, 'unsaved'}
 	mut client := Client.start()
 	defer { client.close() }
@@ -1693,10 +1699,10 @@ fn test_stdio_cancels_large_parse_through_queued_requests() {
 }
 
 fn test_stdio_reference_search_crosses_empty_manifest_without_false_candidates() {
-	root := os.join_path(os.temp_dir(), 'vpls-manifest-${os.getpid()}')
+	root := TempDir.create('manifest')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/other')!
 	os.mkdir_all(root + '/invalid')!
-	defer { os.rmdir_all(root) or { panic(err) } }
 	os.write_file(root + '/v.mod', "Module { name: 'manifest' }")!
 	os.write_file(root + '/other/v.mod', '')!
 	os.write_file(root + '/other/item.v', 'module other\nfn target() {}')!
@@ -1706,7 +1712,7 @@ fn test_stdio_reference_search_crosses_empty_manifest_without_false_candidates()
 	os.write_file(root + '/invalid/item.v', decoy)!
 	content := 'fn target() {}\nfn main() { target() }'
 	os.write_file(root + '/main.v', content)!
-	uri := 'file://' + root
+	uri := root.uri()
 	folder := lsp.WorkspaceFolder{uri, 'manifest'}
 	mut client := Client.start()
 	defer { client.close() }
@@ -1730,16 +1736,14 @@ fn test_stdio_reference_search_crosses_empty_manifest_without_false_candidates()
 }
 
 fn test_stdio_refreshes_tokens_and_hints_after_dependency_edits() {
-	root := os.join_path(os.temp_dir(), 'vpls-token-refresh-${os.getpid()}')
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('token-refresh')!
+	defer { root.remove() }
 	app := 'module main\nfn read(box Box) int { take(1)\n return box.value }'
 	library := root + '/box.v'
 	initial := 'module main\nstruct Box { value int }\nfn take(old int) {}'
 	os.write_file(library, initial)!
 	os.write_file(root + '/main.v', app)!
-	url := urllib.URL{ scheme: 'file', path: root }
-	uri := url.str()
+	uri := root.uri()
 	refresh_caps := '{"refreshSupport":true}'
 	workspace := '"semanticTokens":${refresh_caps},"inlayHint":${refresh_caps}'
 	inlay := '"inlayHint":{"resolveSupport":{"properties":["tooltip"]}}'
@@ -1797,9 +1801,9 @@ fn test_stdio_refreshes_tokens_and_hints_after_dependency_edits() {
 }
 
 fn test_stdio_import_links_and_argument_hints_follow_the_resolved_module() {
-	root := os.join_path(os.temp_dir(), 'vpls-hints-${os.getpid()}')
+	root := TempDir.create('hints')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/lib')!
-	defer { os.rmdir_all(root) or {} }
 	os.write_file(root + '/v.mod', "Module { name: 'hints' }")!
 	signature := 'pub fn pair(left, right int) int'
 	library := 'module lib\n${signature} { return left + right }\n' +
@@ -1810,8 +1814,7 @@ fn test_stdio_import_links_and_argument_hints_follow_the_resolved_module() {
 		'/* 😀 */ other.pair(other.pair(1, 2), right)\n' +
 		'other.fill(mut values)\nunknown(3)\n}'
 	os.write_file(root + '/main.v', content)!
-	url := urllib.URL{ scheme: 'file', path: root }
-	uri := url.str()
+	uri := root.uri()
 	properties := '"properties":["tooltip","label.location"]'
 	hints_cap := '"inlayHint":{"resolveSupport":{${properties}}}'
 	caps := '{"textDocument":{"diagnostic":{},${hints_cap}}}'
@@ -1955,8 +1958,8 @@ fn test_stdio_fix_all_resolves_the_verified_edits_for_one_document_version() {
 }
 
 fn test_stdio_field_edits_preserve_values_and_use_the_visible_record() {
-	root := os.join_path(os.temp_dir(), 'vpls-fields-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('fields')!
+	defer { root.remove() }
 	library := 'module model\npub struct Pair[T] {\n hidden int\npub:\n' +
 		' first T\n second T\n}\npub type IntPair = Pair[int]\n' +
 		'pub fn take(n int, p IntPair) {}'
@@ -1971,7 +1974,7 @@ fn test_stdio_field_edits_preserve_values_and_use_the_visible_record() {
 	files.write(root)!
 	mut client := Client.start()
 	defer { client.close() }
-	base := urllib.URL{ scheme: 'file', path: root }.str()
+	base := root.uri()
 	client.initialize_repository(base)!
 	mut doc := RepositoryDocument{ uri: base + '/main.v', content: content }
 	doc.open(mut client)
@@ -2044,8 +2047,8 @@ fn test_stdio_interface_navigation_across_workspace_modules() {
 }
 
 fn check_interface_navigation(result string, expression string) ! {
-	root := os.join_path(os.temp_dir(), 'vpls-interfaces-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('interfaces')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/api')!
 	os.mkdir_all(root + '/impl')!
 	os.write_file(root + '/v.mod', "Module { name: 'relations' }")!
@@ -2067,8 +2070,7 @@ fn check_interface_navigation(result string, expression string) ! {
 	os.write_file(root + '/main.v', 'module main\nimport api\nimport impl')!
 	os.write_file(root + '/api/api.v', spec)!
 	os.write_file(root + '/impl/entry.v', concrete)!
-	url := urllib.URL{ scheme: 'file', path: root }
-	base := url.str()
+	base := root.uri()
 	doc := base + '/api/api.v'
 	target := base + '/impl/entry.v'
 	mut client := Client.start()
@@ -2106,8 +2108,8 @@ fn check_interface_navigation(result string, expression string) ! {
 }
 
 fn test_stdio_call_hierarchy_groups_direct_calls_across_files() {
-	root := os.join_path(os.temp_dir(), 'vpls-calls-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('calls')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/api')!
 	os.write_file(root + '/v.mod', "Module { name: 'calls' }")!
 	api := 'module api\npub fn leaf() { leaf() }\npub struct Engine {}\n' +
@@ -2126,8 +2128,7 @@ fn test_stdio_call_hierarchy_groups_direct_calls_across_files() {
 	].join('\n')
 	os.write_file(root + '/api/api.v', api)!
 	os.write_file(root + '/main.v', content)!
-	url := urllib.URL{ scheme: 'file', path: root }
-	base := url.str()
+	base := root.uri()
 	mut client := Client.start()
 	defer { client.close() }
 	client.initialize_repository(base)!
@@ -2178,9 +2179,8 @@ fn test_stdio_selected_field_lenses_use_negotiated_positions() {
 	client.initialize('{"capabilities":{${general}},${options}}')!
 	source := 'module main\nstruct Box { /* 😀 */ value int }\n' +
 		'fn get(b Box) int { return b.value }'
-	root := os.join_path(os.temp_dir(), 'vpls-field-lens-${os.getpid()}')
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('field-lens')!
+	defer { root.remove() }
 	path := root + '/fields.v'
 	link := root + '/open.v'
 	os.write_file(path, source)!
@@ -2208,8 +2208,8 @@ fn test_stdio_selected_field_lenses_use_negotiated_positions() {
 }
 
 fn test_stdio_resolves_code_lenses_across_build_contexts() {
-	root := os.join_path(os.temp_dir(), 'vpls-lenses-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('lenses')!
+	defer { root.remove() }
 	folder := create_shared_workspace(root)!
 	base := folder.uri
 	path := root + '/shared/api.v'
@@ -2301,9 +2301,8 @@ fn test_stdio_resolves_code_lenses_across_build_contexts() {
 }
 
 fn test_stdio_runnable_plans_are_bound_to_the_saved_declaration() {
-	root := os.join_path(os.temp_dir(), 'vpls lens #${os.getpid()}')
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('lens #')!
+	defer { root.remove() }
 	path := root + '/worker_test.v'
 	content := 'module main\nfn /* 😀 */ test_worker() ! {}\n'
 	os.write_file(path, content)!
@@ -2364,8 +2363,8 @@ fn test_stdio_runnable_plans_are_bound_to_the_saved_declaration() {
 }
 
 fn test_stdio_import_paths_respect_module_headers_and_build_contexts() {
-	root := os.join_path(os.temp_dir(), 'vpls_paths_${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('paths')!
+	defer { root.remove() }
 	files := FixtureFiles({
 		'v.mod':                  'Module {}'
 		'group/caller/v.mod':     'Module {}'
@@ -2378,7 +2377,7 @@ fn test_stdio_import_paths_respect_module_headers_and_build_contexts() {
 	files.write(root)!
 	mut client := Client.start()
 	defer { client.close() }
-	base := urllib.URL{ scheme: 'file', path: root }.str()
+	base := root.uri()
 	client.initialize_repository(base)!
 	mut changed := RepositoryDocument{
 		uri:     base + '/kits/wrong/main.v'
@@ -2412,9 +2411,8 @@ fn test_stdio_import_paths_respect_module_headers_and_build_contexts() {
 }
 
 fn test_stdio_auto_import_resolves_visible_modules_at_one_version() {
-	root := os.join_path(os.temp_dir(), 'vpls_import_${os.getpid()}')
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('import')!
+	defer { root.remove() }
 	os.write_file(root + '/.v.mod.stop', '')!
 	os.write_file(root + '/v.mod', "Module { name: 'imports' }")!
 	library := [
@@ -2432,7 +2430,7 @@ fn test_stdio_auto_import_resolves_visible_modules_at_one_version() {
 	os.write_file(root + '/main.v', source)!
 	mut client := Client.start()
 	defer { client.close() }
-	url := urllib.URL{ scheme: 'file', path: root }
+	base := root.uri()
 	features := '"snippetSupport":true,"labelDetailsSupport":true'
 	properties := json2.encode(['additionalTextEdits', 'detail'])
 	resolve := '"resolveSupport":{"properties":${properties}}'
@@ -2440,10 +2438,10 @@ fn test_stdio_auto_import_resolves_visible_modules_at_one_version() {
 	kinds := '{"codeActionKind":{"valueSet":["quickfix"]}}'
 	actions := '"codeAction":{"codeActionLiteralSupport":${kinds}}'
 	caps := '{"textDocument":{"completion":{${item}},${actions}}}'
-	folders := json2.encode([WorkspaceFolder{url.str(), 'imports'}])
+	folders := json2.encode([WorkspaceFolder{base, 'imports'}])
 	params := '{"capabilities":${caps},"workspaceFolders":${folders}}'
 	client.initialize(params)!
-	uri := url.str() + '/main.v'
+	uri := base + '/main.v'
 	mut doc := RepositoryDocument{ uri: uri, content: source }
 	doc.open(mut client)
 	snapshot := Snapshot.new(source)!
@@ -2492,9 +2490,8 @@ fn test_stdio_auto_import_resolves_visible_modules_at_one_version() {
 }
 
 fn test_stdio_organize_imports_preserves_effects_and_attached_comments() {
-	root := os.join_path(os.temp_dir(), 'vpls_organize_${os.getpid()}')
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('organize')!
+	defer { root.remove() }
 	os.write_file(root + '/v.mod', "Module { name: 'imports' }")!
 	widgets := [
 		'pub struct Widget {}',
@@ -2577,8 +2574,8 @@ fn (root FileMoves) params(paths map[string]string) string {
 }
 
 fn test_stdio_file_rename_preserves_import_bindings_before_a_batch_move() {
-	root := os.join_path(os.temp_dir(), 'vpls move #${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('move #')!
+	defer { root.remove() }
 	files := FixtureFiles({
 		'v.mod':              'Module {}'
 		'main.v':             'module main'
@@ -2591,7 +2588,7 @@ fn test_stdio_file_rename_preserves_import_bindings_before_a_batch_move() {
 		'other/use.v':        'module other\nimport lib.old'
 	})
 	files.write(root)!
-	base := urllib.URL{ scheme: 'file', path: root }.str()
+	base := root.uri()
 	moves := FileMoves(base)
 	mut client := Client.start()
 	defer { client.close() }
@@ -2656,14 +2653,14 @@ fn test_stdio_file_rename_preserves_import_bindings_before_a_batch_move() {
 }
 
 fn test_stdio_create_and_delete_refresh_directory_contents() {
-	root := os.join_path(os.temp_dir(), 'vpls entries #${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('entries #')!
+	defer { root.remove() }
 	app := FixtureFiles({
 		'v.mod':  'Module {}'
 		'main.v': 'module main\nimport pkg'
 	})
 	app.write(root)!
-	base := urllib.URL{ scheme: 'file', path: root }.str()
+	base := root.uri()
 	mut client := Client.start()
 	defer { client.close() }
 	ops := '"fileOperations":{"didCreate":true,"didDelete":true}'
@@ -2714,8 +2711,8 @@ fn test_stdio_create_and_delete_refresh_directory_contents() {
 }
 
 fn test_stdio_completed_renames_refresh_disk_and_preserve_open_documents() {
-	root := os.join_path(os.temp_dir(), 'vpls did move #${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('did move #')!
+	defer { root.remove() }
 	files := FixtureFiles({
 		'v.mod':        'Module {}'
 		'main.v':       'module main\nimport old\nimport kit\nimport older'
@@ -2726,7 +2723,7 @@ fn test_stdio_completed_renames_refresh_disk_and_preserve_open_documents() {
 		'dest.v':       'module main\nstruct Destination {}'
 	})
 	files.write(root)!
-	base := urllib.URL{ scheme: 'file', path: root }.str()
+	base := root.uri()
 	mut client := Client.start()
 	defer { client.close() }
 	workspace := '{"fileOperations":{"didRename":true}}'
@@ -2777,8 +2774,8 @@ fn test_stdio_completed_renames_refresh_disk_and_preserve_open_documents() {
 }
 
 fn test_stdio_file_move_preserves_relative_imports_in_a_split_module() {
-	root := os.join_path(os.temp_dir(), 'vpls-split-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('split')!
+	defer { root.remove() }
 	files := FixtureFiles({
 		'v.mod':           'Module {}'
 		'one/a.v':         'module one\nimport dep'
@@ -2789,7 +2786,7 @@ fn test_stdio_file_move_preserves_relative_imports_in_a_split_module() {
 		'main.v':          'module main\nimport one'
 	})
 	files.write(root)!
-	base := urllib.URL{ scheme: 'file', path: root }.str()
+	base := root.uri()
 	moves := FileMoves(base)
 	mut client := Client.start()
 	defer { client.close() }
@@ -2825,8 +2822,8 @@ fn test_stdio_file_move_preserves_relative_imports_in_a_split_module() {
 }
 
 fn test_stdio_file_move_rejects_conflicting_build_contexts() {
-	root := os.join_path(os.temp_dir(), 'vpls-rename-roots-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('rename-roots')!
+	defer { root.remove() }
 	files := FixtureFiles({
 		'one/v.mod':     'Module {}'
 		'two/v.mod':     'Module {}'
@@ -2837,7 +2834,7 @@ fn test_stdio_file_move_rejects_conflicting_build_contexts() {
 		'shared/main.v': 'module shared\nimport dep'
 	})
 	files.write(root)!
-	base := urllib.URL{ scheme: 'file', path: root }.str()
+	base := root.uri()
 	mut client := Client.start()
 	defer { client.close() }
 	client.initialize_repository(base)!
@@ -2849,8 +2846,8 @@ fn test_stdio_file_move_rejects_conflicting_build_contexts() {
 }
 
 fn test_stdio_manifest_save_switches_workspace_members_without_a_watcher() {
-	root := os.join_path(os.temp_dir(), 'vpls-save-${os.getpid()}')
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('save')!
+	defer { root.remove() }
 	before := "Module { workspaces: ['one'] }"
 	after := "Module { workspaces: ['two'] }"
 	files := FixtureFiles({
@@ -2861,7 +2858,7 @@ fn test_stdio_manifest_save_switches_workspace_members_without_a_watcher() {
 		'two/item.v': 'module two\nstruct SecondMember {}'
 	})
 	files.write(root)!
-	base := urllib.URL{ scheme: 'file', path: root }.str()
+	base := root.uri()
 	mut client := Client.start()
 	defer { client.close() }
 	options := '{"textDocument":{"synchronization":{"didSave":true}}}'

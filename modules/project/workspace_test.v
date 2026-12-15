@@ -1,7 +1,7 @@
 module project
 
 import os
-import modules.testkit.io { Memory }
+import modules.testkit.io { Memory, TempDir }
 import modules.vfs { Store }
 
 fn test_workspace_capture_selection_install_and_refresh() {
@@ -130,9 +130,9 @@ fn test_workspace_uri_rejects_remote_relative_and_invalid_paths() {
 }
 
 fn test_source_roots_preserve_identity_after_deletion_through_aliases() {
-	root := os.join_path(os.temp_dir(), 'vpls-roots-${os.getpid()}')
+	root := TempDir.create('roots')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/actual dir')!
-	defer { os.rmdir_all(root) or { panic(err) } }
 	os.symlink(root + '/actual dir', root + '/alias')!
 	alias := LocalPath.uri(root + '/alias')!
 	directory := DirectoryListing.read(Disk{}, LocalPath.from_uri(alias)!)!
@@ -162,10 +162,10 @@ fn test_missing_relative_path_keeps_its_first_component() {
 }
 
 fn test_directory_identity_distinguishes_files_links_and_directory_cycles() {
-	root := os.join_path(os.temp_dir(), 'vpls-entry-${os.getpid()}')
+	root := TempDir.create('entry')!
+	defer { root.remove() }
 	os.mkdir_all(root + '/src')!
 	os.mkdir_all(root + '/other')!
-	defer { os.rmdir_all(root) or { panic(err) } }
 	os.write_file(root + '/src/first.v', 'fn first() {}')!
 	os.write_file(root + '/other/second.v', 'fn second() {}')!
 	os.symlink(root + '/src', root + '/alias')!

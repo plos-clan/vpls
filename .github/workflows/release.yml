@@ -1,0 +1,68 @@
+name: Release
+on: workflow_dispatch
+concurrency: release
+permissions: { contents: read }
+
+jobs:
+  build:
+    name: Build ${{ matrix.id }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+        - { os: ubuntu-latest, id: linux-x86_64, v: linux }
+        - { os: ubuntu-26.04-arm, id: linux-arm64, v: linux_arm64 }
+        - { os: macos-latest, id: macos-arm64, v: macos_arm64 }
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install V
+      env:
+        GH_TOKEN: ${{ github.token }}
+        V_ZIP: v_${{ matrix.v }}.zip
+      run: |
+        gh release download 0.5.3 -R vlang/v -p "$V_ZIP"
+        if [ "$RUNNER_OS" = macOS ]; then
+          ditto -x -k "$V_ZIP" "$RUNNER_TEMP"
+        else
+          unzip -q "$V_ZIP" -d "$RUNNER_TEMP"
+        fi
+        echo "$RUNNER_TEMP/v" >> "$GITHUB_PATH"
+    - run: make VFLAGS='-cc clang -prod'
+    - run: v -cc clang test tests/stdio_test.v
+    - run: tar -czf "vpls-$TARGET.tar.gz" LICENSE -C build vpls
+      env:
+        TARGET: "${{ matrix.id }}"
+    - uses: actions/upload-artifact@v7
+      with:
+        path: vpls-*.tar.gz
+        archive: false
+        if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-tags: true
+        persist-credentials: false
+    - id: version
+      run: |
+        tag=$(sed -nE "s/^\s*version:\s*'(.+)'$/v\1/p" v.mod)
+        test -z "$(git tag --list "$tag")"
+        echo "tag=${tag:?Missing version}" >> "$GITHUB_OUTPUT"
+    - uses: oven-sh/setup-bun@v2
+    - run: bun install --frozen-lockfile && bun run package
+      working-directory: vscode
+    - uses: actions/download-artifact@v8
+      with: { merge-multiple: true }
+    - uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ steps.version.outputs.tag }}
+        target_commitish: ${{ github.sha }}
+        draft: true
+        fail_on_unmatched_files: true
+        files: |
+          vpls-*.tar.gz
+          vscode/dist/v.vsix

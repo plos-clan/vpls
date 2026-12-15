@@ -1,14 +1,13 @@
 module host
 
 import os
-import rand
+import modules.testkit.io { TempDir }
 import modules.task { Control }
 import modules.formatting { Document }
 
 fn test_library_and_compiler_are_independent_capabilities() {
-	folder := os.join_path(os.temp_dir(), 'vpls-layers-' + rand.uuid_v4())
-	os.mkdir(folder, mode: 0o700)!
-	defer { os.rmdir_all(folder) or {} }
+	folder := TempDir.create('layers')!
+	defer { folder.remove() }
 	library := os.join_path_single(folder, 'library')
 	builtin := os.join_path_single(library, 'builtin')
 	modules := os.join_path_single(folder, 'modules')
@@ -38,9 +37,8 @@ fn test_compiler_links_keep_the_selected_library_and_entry_point() {
 	$if windows {
 		return
 	}
-	folder := os.join_path(os.temp_dir(), 'vpls-links-' + rand.uuid_v4())
-	os.mkdir(folder, mode: 0o700)!
-	defer { os.rmdir_all(folder) or {} }
+	folder := TempDir.create('links')!
+	defer { folder.remove() }
 	installed := os.join_path(folder, 'installed', 'v')
 	library := os.join_path(os.dir(installed), 'vlib')
 	os.mkdir_all(library)!
@@ -76,9 +74,8 @@ fn test_compiler_links_keep_the_selected_library_and_entry_point() {
 }
 
 fn test_library_search_stays_within_the_compiler_installation() {
-	folder := os.join_path(os.temp_dir(), 'vpls-layout-' + rand.uuid_v4())
-	os.mkdir(folder, mode: 0o700)!
-	defer { os.rmdir_all(folder) or {} }
+	folder := TempDir.create('layout')!
+	defer { folder.remove() }
 	packaged := os.join_path(folder, 'lib', 'vlib')
 	checkout := os.join_path(folder, 'vlib')
 	name := $if windows { 'v.exe' } $else { 'v' }

@@ -4,6 +4,7 @@ import modules.server { Silent }
 import json2
 import modules.lsp { Location }
 import modules.rpc { Payload, RemoteError }
+import modules.testkit.io { TempDir }
 import modules.testkit.protocol { Client }
 import net.urllib
 import os
@@ -71,13 +72,11 @@ fn test_discovered_project_navigation_refresh_and_failed_capture() {
 }
 
 fn test_new_overlay_changes_membership_without_disk_events() {
-	root := os.join_path(os.temp_dir(), 'vpls-overlay-input-${os.getpid()}')
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or { panic(err) } }
+	root := TempDir.create('overlay-input')!
+	defer { root.remove() }
 	os.write_file(root + '/v.mod', 'Module {}')!
 	os.write_file(root + '/main.v', 'fn main() { added() }')!
-	url := urllib.URL{ scheme: 'file', path: root }
-	uri := url.str()
+	uri := root.uri()
 	mut client := Client.workspace(uri)!
 	params := '{"textDocument":{"uri":"${uri}/main.v"},' +
 		'"position":{"line":0,"character":12}}'
@@ -97,8 +96,8 @@ fn test_new_overlay_changes_membership_without_disk_events() {
 }
 
 fn test_manifest_member_changes_update_symbols_and_reverse_dependencies() {
-	base := os.join_path(os.temp_dir(), 'vpls-members-${os.getpid()}')
-	defer { os.rmdir_all(base) or { panic(err) } }
+	base := TempDir.create('members')!
+	defer { base.remove() }
 	root := base + '/app'
 	api := root + '/api'
 	tool := base + '/tools/cli'

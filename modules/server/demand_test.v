@@ -1,6 +1,7 @@
 module server
 
 import modules.hir { Span }
+import modules.testkit.io { TempDir }
 import modules.testkit.protocol { SymbolModel }
 import modules.host { Toolchain }
 import modules.project {
@@ -13,17 +14,16 @@ import modules.lsp { DocumentIdentifier, InputPosition, PositionParams }
 import modules.rpc { Codec, Id, Notification, Payload, Request, Response }
 import modules.text { Edit }
 import modules.vfs { FileId, Store }
-import net.urllib
 import os
 
 struct DemandFixture {
-	root string
+	root TempDir
 	main string
 	uri  string
 }
 
 fn DemandFixture.new() !DemandFixture {
-	root := os.join_path(os.temp_dir(), 'vpls-demand-${os.getpid()}')
+	root := TempDir.create('demand')!
 	os.mkdir_all(root + '/dep')!
 	os.mkdir_all(root + '/other')!
 	os.mkdir_all(root + '/caller')!
@@ -34,12 +34,11 @@ fn DemandFixture.new() !DemandFixture {
 	os.write_file(root + '/caller/item.v', caller)!
 	main := 'module main\nimport dep\nfn work(x dep.Item) { y := x\n use(y) }'
 	os.write_file(root + '/main.v', main)!
-	url := urllib.URL{ scheme: 'file', path: root + '/main.v' }
-	return DemandFixture{root, main, url.str()}
+	return DemandFixture{root, main, root.uri() + '/main.v'}
 }
 
 fn (f DemandFixture) folders(children ...string) !WorkspaceRoots {
-	mut paths := [f.root]
+	mut paths := [string(f.root)]
 	for child in children { paths << f.root + '/' + child }
 	return paths.map(LocalPath(it).workspace_root()!)
 }
@@ -87,7 +86,7 @@ fn test_listing_document_links_skips_project_discovery() {
 
 fn test_resolving_import_links_uses_only_the_module_graph() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	uri := fixture.uri
 	content := 'module main\nimport dep as local\nimport absent'
@@ -102,7 +101,7 @@ fn test_resolving_import_links_uses_only_the_module_graph() {
 	response := session.handle(request) as Response
 	found := response.outcome as Payload
 	link := found.decode[lsp.DocumentLink[text.Range]]()!
-	assert link.target? == 'file://' + fixture.root + '/dep/item.v'
+	assert link.target? == fixture.root.uri() + '/dep/item.v'
 	absent := Request{ ...request, params: Payload.from(links[1]) }
 	missing := session.handle(absent) as Response
 	assert (missing.outcome as rpc.RemoteError).code == -32803
@@ -111,14 +110,14 @@ fn test_resolving_import_links_uses_only_the_module_graph() {
 
 fn test_implementation_of_concrete_type_skips_unimported_modules() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	view := session.documents.view(fixture.uri)!
 	point := view.text.position(fixture.main.index('Item')?, .utf16)!
 	method := protocol.DocumentMethod{ name: 'implementation' }
 	reply := method.at(mut session, fixture.uri, point)
 	assert (reply.outcome as Payload).to_json() == '[]'
-	other := 'file://' + fixture.root + '/other/item.v'
+	other := fixture.root.uri() + '/other/item.v'
 	assert session.documents.store.id(other) == none
 }
 
@@ -148,12 +147,12 @@ fn test_completion_keeps_semantic_projects_and_needs_no_local_world() {
 
 fn test_open_modules_keep_independent_discovery_and_project_queries() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	mut documents := &session.documents
 	first := documents.store.open(fixture.uri, 1, fixture.main)!
-	other_uri := 'file://' + fixture.root + '/other/item.v'
+	other_uri := fixture.root.uri() + '/other/item.v'
 	other_text := os.read_file(fixture.root + '/other/item.v')!
 	second := documents.store.open(other_uri, 1, other_text)!
 	a := documents.project(documents.store.view(first)!)!
@@ -167,7 +166,7 @@ fn test_open_modules_keep_independent_discovery_and_project_queries() {
 		assert voidptr(documents.project(right)!) == voidptr(b)
 	}
 	assert provider.reads.resolved.len == reads
-	detached := 'file://' + fixture.root + '/caller/scratch.v'
+	detached := fixture.root.uri() + '/caller/scratch.v'
 	documents.store.open(detached, 1, 'module caller')!
 	left := documents.store.view(first)!
 	assert voidptr(documents.project(left)!) == voidptr(a)
@@ -186,7 +185,7 @@ fn test_open_modules_keep_independent_discovery_and_project_queries() {
 
 fn test_bound_calls_skip_export_discovery() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	body := 'fn ready() {}\nfn run() { ready() }'
 	session.documents.store.open(fixture.uri, 1, body)!
@@ -200,8 +199,8 @@ fn test_bound_calls_skip_export_discovery() {
 
 fn test_auto_import_tracks_transitive_cycles_across_directories() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
-	base := 'file://' + fixture.root
+	defer { fixture.root.remove() }
+	base := fixture.root.uri()
 	mut session := fixture.session()!
 	session.completion_options = lsp.CompletionOptions{
 		auto_import:   true
@@ -239,7 +238,7 @@ fn test_auto_import_tracks_transitive_cycles_across_directories() {
 
 fn test_deferred_import_resolves_after_eviction_and_rechecks_the_file() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	path := fixture.root + '/other/item.v'
 	lib := 'module other\npub struct DeferredImport {}'
 	os.write_file(path, lib)!
@@ -254,14 +253,14 @@ fn test_deferred_import_resolves_after_eviction_and_rechecks_the_file() {
 	source := 'module main\nfn probe(x DeferredImport) {}'
 	d.store.open(fixture.uri, 1, source)!
 	session.prime_workspace()!
-	assert d.imports.includes(LocalPath.uri(path)!)
+	uri := LocalPath.uri(path)!
+	assert d.imports.includes(uri)
 	method := protocol.DocumentMethod{ name: 'completion' }
 	point := text.Position{1, 'fn probe(x DeferredImport'.len}
 	reply := method.at(mut session, fixture.uri, point)
 	list := (reply.outcome as Payload).decode[lsp.CompletionList]()!
 	offers := list.items.filter(it.label == 'DeferredImport')
 	assert offers.len == 1
-	uri := 'file://' + path
 	assert d.store.find(uri, .loaded) == none
 	params := Payload.from(offers[0])
 	method_name := 'completionItem/resolve'
@@ -282,7 +281,7 @@ fn test_deferred_import_resolves_after_eviction_and_rechecks_the_file() {
 
 fn test_import_edits_refresh_closure_and_close_restores_disk() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	mut documents := &session.documents
 	id := documents.store.open(fixture.uri, 1, fixture.main)!
@@ -293,7 +292,8 @@ fn test_import_edits_refresh_closure_and_close_restores_disk() {
 	edit := Edit{ text: changed }
 	documents.store.change(fixture.uri, 2, [edit], .utf16)!
 	after := documents.project(documents.store.view(id)!)!
-	other := documents.store.id('file://' + fixture.root + '/other/item.v')?
+	other_uri := fixture.root.uri() + '/other/item.v'
+	other := documents.store.id(other_uri)?
 	assert after.source(other) != none
 	assert after.definition(id, changed.index('Other')?) != none
 	documents.close_file(fixture.uri)!
@@ -306,14 +306,14 @@ fn test_import_edits_refresh_closure_and_close_restores_disk() {
 
 fn test_global_references_load_callers_without_expanding_interactive_project() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('caller')!
 	mut documents := &session.documents
 	id := documents.store.open(fixture.uri, 1, fixture.main)!
 	query := fixture.query(mut session)!
 	locations := query.references(.all)!
 	assert locations.len == 3
-	caller_uri := 'file://' + fixture.root + '/caller/item.v'
+	caller_uri := fixture.root.uri() + '/caller/item.v'
 	assert locations.any(it.uri == caller_uri)
 	assert documents.files.cached(documents.store.id(caller_uri)?) != none
 	current := documents.project(documents.store.view(id)!)!
@@ -322,7 +322,7 @@ fn test_global_references_load_callers_without_expanding_interactive_project() {
 
 fn test_loose_document_loads_real_dependencies_without_workspace_inventory() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := Toolchain.system()!.workspace
 	mut session := Session.new(&Store{}, provider)
 	mut documents := &session.documents
@@ -331,13 +331,13 @@ fn test_loose_document_loads_real_dependencies_without_workspace_inventory() {
 	offset := fixture.main.index('Item')?
 	link := current.definition(id, offset)?
 	target := current.source(link.target.symbol.owner.file)?
-	assert target.view.uri == 'file://' + fixture.root + '/dep/item.v'
+	assert target.view.uri == fixture.root.uri() + '/dep/item.v'
 	assert documents.graph == none
 }
 
 fn test_unrelated_unsynchronized_document_does_not_block_dependency_query() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	mut documents := &session.documents
 	id := documents.store.open(fixture.uri, 1, fixture.main)!
@@ -352,15 +352,15 @@ fn test_unrelated_unsynchronized_document_does_not_block_dependency_query() {
 
 fn test_private_callers_survive_cache_release_and_an_unsynchronized_importer() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	path := fixture.root + '/dep/item.v'
 	code := 'module dep\nfn leaf() {}\npub fn entry() { leaf() }'
 	os.write_file(path, code)!
-	mut client := protocol.Client.workspace('file://' + fixture.root)!
+	mut client := protocol.Client.workspace(fixture.root.uri())!
 	importer := client.store.open(fixture.uri, 1, fixture.main)!
 	client.session.documents.lost[importer] = 2
 	prepare := protocol.DocumentMethod{ name: 'prepareCallHierarchy' }
-	uri := 'file://' + path
+	uri := LocalPath.uri(path)!
 	reply := prepare.at(mut client.session, uri, text.Position{1, 3})
 	nodes := (reply.outcome as Payload).decode[[]lsp.HierarchyItem]()!
 	assert nodes.len == 1
@@ -373,12 +373,12 @@ fn test_private_callers_survive_cache_release_and_an_unsynchronized_importer() {
 
 fn test_querying_dependency_discards_importers_from_interactive_closure() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	mut documents := &session.documents
 	id := documents.store.open(fixture.uri, 1, fixture.main)!
 	before := documents.project(documents.store.view(id)!)!
-	dep_uri := 'file://' + fixture.root + '/dep/item.v'
+	dep_uri := fixture.root.uri() + '/dep/item.v'
 	dependency := documents.store.id(dep_uri)?
 	assert before.source(dependency) != none
 	current := documents.project(documents.store.view(dependency)!)!
@@ -389,13 +389,13 @@ fn test_querying_dependency_discards_importers_from_interactive_closure() {
 
 fn test_symbols_remain_available_after_switching_dependency_roots() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	fixture.query(mut session)!
 	mut documents := &session.documents
 	main := documents.store.id(fixture.uri)?
 	previous := documents.files.cached(main)?
-	dep_uri := 'file://' + fixture.root + '/dep/item.v'
+	dep_uri := fixture.root.uri() + '/dep/item.v'
 	dependency := documents.store.id(dep_uri)?
 	current := documents.project(documents.store.view(dependency)!)!
 	assert current.source(main) == none
@@ -410,14 +410,14 @@ fn test_symbols_remain_available_after_switching_dependency_roots() {
 
 fn test_reference_candidates_skip_unrelated_files_and_reject_homonyms() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('caller')!
 	mut documents := &session.documents
 	documents.store.open(fixture.uri, 1, fixture.main)!
 	os.rm(fixture.root + '/other/item.v')!
 	query := fixture.query(mut session)!
 	assert query.references(.all)!.len == 3
-	uri := 'file://' + fixture.root + '/other/item.v'
+	uri := fixture.root.uri() + '/other/item.v'
 	content := 'module other\nstruct Item {}\nfn use(x Item) {}'
 	documents.store.open(uri, 1, content)!
 	updated := fixture.query(mut session)!
@@ -428,10 +428,10 @@ fn test_reference_candidates_skip_unrelated_files_and_reject_homonyms() {
 
 fn test_references_include_declaration_without_index_candidates() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	mut documents := &session.documents
-	uri := 'file://' + fixture.root + '/other/item.v'
+	uri := fixture.root.uri() + '/other/item.v'
 	view := documents.view(uri)!
 	position := view.text.position(view.text.content.index('Other')?, .utf16)!
 	document := DocumentIdentifier{uri}
@@ -449,16 +449,16 @@ fn test_references_include_declaration_without_index_candidates() {
 
 fn test_reference_sync_validation_is_limited_to_candidate_dependencies() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('caller')!
 	mut documents := &session.documents
 	documents.store.open(fixture.uri, 1, fixture.main)!
-	uri := 'file://' + fixture.root + '/other/item.v'
+	uri := fixture.root.uri() + '/other/item.v'
 	documents.store.open(uri, 1, 'struct Other {}')!
 	documents.lost[documents.store.id(uri)?] = 2
 	query := fixture.query(mut session)!
 	assert query.references(.all)!.len == 3
-	caller := 'file://' + fixture.root + '/caller/item.v'
+	caller := fixture.root.uri() + '/caller/item.v'
 	content := 'import dep\nfn call(x dep.Item) {}'
 	documents.store.open(caller, 1, content)!
 	updated := fixture.query(mut session)!
@@ -473,14 +473,14 @@ fn test_reference_sync_validation_is_limited_to_candidate_dependencies() {
 
 fn test_watched_files_refresh_symbols_references_and_keep_old_snapshots() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('caller', 'other')!
 	mut documents := &session.documents
 	session.documents.store.open(fixture.uri, 1, fixture.main)!
 	before := fixture.query(mut session)!
 	assert before.references(.all)!.len == 3
 	path := fixture.root + '/other/item.v'
-	uri := 'file://' + path
+	uri := LocalPath.uri(path)!
 	os.write_file(path, 'import dep\nfn added(x dep.Item) {}')!
 	packet := '{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles",' +
 		'"params":{"changes":[{"uri":"' + uri + '","type":2}]}}'
@@ -525,10 +525,10 @@ fn test_watch_registration_follows_client_capability_and_reports_failure() {
 
 fn test_watched_creation_and_disk_changes_preserve_open_overlays() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('other')!
 	path := fixture.root + '/extra.v'
-	uri := 'file://' + path
+	uri := LocalPath.uri(path)!
 	os.write_file(path, 'struct Added {}')!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	assert SymbolModel.search(mut session, 'Added')!.len == 1
@@ -589,7 +589,7 @@ fn test_workspace_discovery_leaves_open_outlines_on_demand() {
 
 fn test_symbol_search_reuses_dependencies_when_opening_a_peer() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	session.documents.folders = fixture.folders()!
@@ -598,7 +598,7 @@ fn test_symbol_search_reuses_dependencies_when_opening_a_peer() {
 	graph := session.documents.graph?
 	assert fixture.uri in session.documents.symbols.entries
 
-	uri := 'file://' + fixture.root + '/other/item.v'
+	uri := fixture.root.uri() + '/other/item.v'
 	session.documents.store.open(uri, 1, 'fn detached_marker() {}')!
 	query := fixture.query(mut session)!
 	assert query.project.definition(query.file, query.offset) != none
@@ -610,7 +610,7 @@ fn test_symbol_search_reuses_dependencies_when_opening_a_peer() {
 
 fn test_idle_index_reuses_sources_and_rechecks_dirty_imports() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	mut docs := &session.documents
 	uri := fixture.uri
@@ -630,7 +630,7 @@ fn test_idle_index_reuses_sources_and_rechecks_dirty_imports() {
 
 fn test_reference_filter_rechecks_changed_and_unsaved_tests() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	path := fixture.root + '/dep/extra_test.v'
 	uri := LocalPath.uri(path)!
 	os.write_file(path, 'module dep')!
@@ -666,7 +666,7 @@ fn test_reference_filter_rechecks_changed_and_unsaved_tests() {
 
 fn test_implicit_toolchain_dependency_resolves_without_explicit_import() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	os.mkdir(fixture.root + '/builtin')!
 	shadow := 'module builtin\npub fn unbuffer_stdout() {}'
 	os.write_file(fixture.root + '/builtin/shadow.v', shadow)!
@@ -686,7 +686,7 @@ fn test_implicit_toolchain_dependency_resolves_without_explicit_import() {
 
 fn test_import_spelling_changes_keep_the_same_dependency_closure() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	mut documents := &session.documents
@@ -715,16 +715,16 @@ fn test_import_spelling_changes_keep_the_same_dependency_closure() {
 
 fn test_local_selection_preserves_platform_default_replacement() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	path := fixture.root + '/other/target_default.v'
 	os.write_file(path, 'struct Default {}')!
 	mut session := fixture.session('other')!
 	assert SymbolModel.search(mut session, 'Default')!.len == 1
 	native := fixture.root + '/other/target_' + os.user_os() + '.v'
-	uri := 'file://' + native
+	uri := LocalPath.uri(native)!
 	mut store := session.documents.store
 	store.open(uri, 1, 'struct Unsaved {}')!
-	test_uri := 'file://' + fixture.root + '/other/target_test.v'
+	test_uri := fixture.root.uri() + '/other/target_test.v'
 	store.open(test_uri, 1, 'struct TestOnly {}')!
 	assert SymbolModel.search(mut session, 'Default')!.len == 0
 	assert SymbolModel.search(mut session, 'Unsaved')!.len == 1
@@ -748,7 +748,7 @@ fn test_local_selection_preserves_platform_default_replacement() {
 
 fn test_failed_summary_refresh_keeps_previous_catalog_and_disk_snapshot() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	before := session.documents.view(fixture.uri)!
 	previous := SymbolModel.search(mut session, '')!
@@ -763,23 +763,23 @@ fn test_failed_summary_refresh_keeps_previous_catalog_and_disk_snapshot() {
 
 fn test_local_selection_keeps_initial_hidden_directory_policy() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	path := fixture.root + '/.hidden'
 	os.mkdir_all(path)!
 	os.write_file(path + '/item.v', 'struct Hidden {}')!
-	uri := 'file://' + path + '/item.v'
+	uri := LocalPath.uri(path + '/item.v')!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	assert SymbolModel.search(mut session, 'Hidden')!.len == 0
 	os.write_file(fixture.root + '/.visible.v', 'struct Visible {}')!
-	visible := 'file://' + fixture.root + '/.visible.v'
+	visible := fixture.root.uri() + '/.visible.v'
 	session.documents.refresh_workspace([lsp.FileEvent{visible, .created}])!
 	assert SymbolModel.search(mut session, 'Visible')!.len == 1
 }
 
 fn test_compact_catalog_matches_open_symbols_with_unicode_and_containers() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	content := '/* 中😀 */ struct Container { value int\nother string }\n' +
 		'fn (c Container) method() {}'
 	os.write_file(fixture.root + '/main.v', content)!
@@ -795,12 +795,12 @@ fn test_compact_catalog_matches_open_symbols_with_unicode_and_containers() {
 
 fn test_unrelated_disk_events_preserve_interactive_project() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	session.documents.store.open(fixture.uri, 1, fixture.main)!
 	before := fixture.query(mut session)!
 	path := fixture.root + '/other/extra.v'
-	uri := 'file://' + path
+	uri := LocalPath.uri(path)!
 	os.write_file(path, 'struct Unrelated {}')!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	after := fixture.query(mut session)!
@@ -811,7 +811,7 @@ fn test_unrelated_disk_events_preserve_interactive_project() {
 
 fn test_disk_creation_updates_previously_missing_import() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	content := 'import missing\nfn f(x missing.Item) {}'
 	session.documents.store.open(fixture.uri, 1, content)!
@@ -819,7 +819,7 @@ fn test_disk_creation_updates_previously_missing_import() {
 	assert before.project.definition(before.file, before.offset) == none
 	os.mkdir_all(fixture.root + '/missing')!
 	path := fixture.root + '/missing/item.v'
-	uri := 'file://' + path
+	uri := LocalPath.uri(path)!
 	os.write_file(path, 'module missing\npub struct Item {}')!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	after := fixture.query(mut session)!
@@ -828,7 +828,7 @@ fn test_disk_creation_updates_previously_missing_import() {
 
 fn test_catalog_updates_merge_batch_and_preserve_query_results() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('other')!
 	before := SymbolModel.search(mut session, '')!
 	mut events := []lsp.FileEvent{}
@@ -837,20 +837,18 @@ fn test_catalog_updates_merge_batch_and_preserve_query_results() {
 	for index in 0 .. count {
 		path := fixture.root + '/other/added_${index}.v'
 		os.write_file(path, 'struct Added${index} {}')!
-		uri := 'file://' + path
+		uri := LocalPath.uri(path)!
 		events << lsp.FileEvent{uri, .created}
 		added << path
 	}
 	session.documents.refresh_workspace(events)!
-	added.sort()
-	expected := added.map('file://' + it)
+	expected := events.map(it.uri).sorted()
 	cold := SymbolModel.search(mut session, 'Added')!
 	assert cold.map(it.location.uri) == expected
 	assert SymbolModel.search(mut session, 'Added')! == cold
-	events.clear()
-	for path in added {
+	for slot, path in added {
 		os.rm(path)!
-		events << lsp.FileEvent{'file://' + path, .deleted}
+		events[slot] = lsp.FileEvent{events[slot].uri, .deleted}
 	}
 	session.documents.refresh_workspace(events)!
 	assert SymbolModel.search(mut session, '')! == before
@@ -858,15 +856,16 @@ fn test_catalog_updates_merge_batch_and_preserve_query_results() {
 
 fn test_notifications_normalize_localhost_and_escaped_uri() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('other')!
 	path := fixture.root + '/other/with space.v'
 	os.write_file(path, 'struct Canonical {}')!
-	uri := 'file://localhost' + path.replace(' ', '%20')
+	expected := fixture.root.uri() + '/other/with%20space.v'
+	uri := expected.replace_once('file://', 'file://localhost')
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	rows := SymbolModel.search(mut session, 'Canonical')!
 	assert rows.len == 1
-	assert rows[0].location.uri == uri.replace('localhost', '')
+	assert rows[0].location.uri == expected
 	os.rm(path)!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .deleted}])!
 	assert SymbolModel.search(mut session, 'Canonical')!.len == 0
@@ -874,7 +873,7 @@ fn test_notifications_normalize_localhost_and_escaped_uri() {
 
 fn test_local_queries_do_not_load_dependencies_and_semantic_queries_upgrade() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	mut documents := &session.documents
@@ -930,13 +929,14 @@ fn test_untitled_document_resolves_builtin_without_inventing_a_directory() {
 
 fn test_local_edits_reuse_declarations_without_reloading_dependencies() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	mut documents := &session.documents
 	id := documents.store.open(fixture.uri, 1, fixture.main)!
 	before := fixture.query(mut session)!
-	dep := documents.store.id('file://' + fixture.root + '/dep/item.v')?
+	dep_uri := fixture.root.uri() + '/dep/item.v'
+	dep := documents.store.id(dep_uri)?
 	declaration := documents.files.source(documents.store.view(dep)!)!
 	content := fixture.main + '\n'
 	documents.store.change(fixture.uri, 2, [Edit{ text: content }], .utf16)!
@@ -960,7 +960,7 @@ fn test_local_edits_reuse_declarations_without_reloading_dependencies() {
 
 fn test_closing_last_unrelated_document_releases_disk_project() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	query := fixture.query(mut session)!
 	assert query.project.definition(query.file, query.offset) != none
@@ -997,7 +997,7 @@ fn test_rootless_references_include_virtual_documents() {
 
 fn test_discovery_never_promotes_unsaved_import_text_to_disk() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session()!
 	mut documents := &session.documents
 	id := documents.store.open(fixture.uri, 1, fixture.main)!
@@ -1018,7 +1018,7 @@ fn test_discovery_never_promotes_unsaved_import_text_to_disk() {
 
 fn test_rootless_references_keep_the_closed_requesting_module() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := Session.new(&Store{}, Toolchain.system()!.workspace)
 	mut documents := &session.documents
 	id := session.documents.store.open(fixture.uri, 1, fixture.main)!
@@ -1027,13 +1027,13 @@ fn test_rootless_references_keep_the_closed_requesting_module() {
 	query := fixture.query(mut session)!
 	actual := query.references(.all)!
 	uris := actual.map(it.uri).sorted()
-	expected := ['file://' + fixture.root + '/dep/item.v', fixture.uri]
+	expected := [fixture.root.uri() + '/dep/item.v', fixture.uri]
 	assert uris == expected.sorted()
 }
 
 fn test_unreachable_manifest_does_not_block_references() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	other := fixture.root + '/other'
 	content := 'module other\nfn unrelated(item int) {}'
 	os.write_file(other + '/item.v', content)!
@@ -1043,18 +1043,19 @@ fn test_unreachable_manifest_does_not_block_references() {
 	query := fixture.query(mut session)!
 	found := query.references(.all)!
 	expected := [
-		'file://' + fixture.root + '/caller/item.v',
-		'file://' + fixture.root + '/dep/item.v',
+		fixture.root.uri() + '/caller/item.v',
+		fixture.root.uri() + '/dep/item.v',
 		fixture.uri,
 	]
 	assert found.map(it.uri) == expected
 	assert found.len == 3
-	assert session.documents.store.id('file://' + other + '/item.v') == none
+	uri := LocalPath.uri(other + '/item.v')!
+	assert documents.store.id(uri) == none
 }
 
 fn test_empty_manifest_is_a_project_boundary_for_reference_candidates() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	other := fixture.root + '/other'
 	os.write_file(other + '/item.v', 'module other\nstruct Item {}')!
 	os.write_file(other + '/v.mod', '')!
@@ -1063,12 +1064,13 @@ fn test_empty_manifest_is_a_project_boundary_for_reference_candidates() {
 	query := fixture.query(mut session)!
 	found := query.references(.all)!
 	assert found.len == 3
-	assert !found.any(it.uri == 'file://' + other + '/item.v')
+	uri := LocalPath.uri(other + '/item.v')!
+	assert !found.any(it.uri == uri)
 }
 
 fn test_reference_body_edits_reuse_discovery_but_new_members_revalidate() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	mut documents := &session.documents
@@ -1084,7 +1086,7 @@ fn test_reference_body_edits_reuse_discovery_but_new_members_revalidate() {
 	after := fixture.query(mut session)!
 	assert after.references(.all)! == expected
 	assert provider.reads.resolved.len == resolved
-	uri := 'file://' + fixture.root + '/new.v'
+	uri := fixture.root.uri() + '/new.v'
 	store.open(uri, 1, 'module main\nfn extra() {}')!
 	added := fixture.query(mut session)!
 	assert added.references(.all)! == expected
@@ -1098,9 +1100,9 @@ fn test_reference_body_edits_reuse_discovery_but_new_members_revalidate() {
 fn test_import_added_on_disk_or_in_overlay_adds_a_caller() {
 	for overlay in [false, true] {
 		fixture := DemandFixture.new()!
-		defer { os.rmdir_all(fixture.root) or { panic(err) } }
+		defer { fixture.root.remove() }
 		path := fixture.root + '/other/item.v'
-		uri := 'file://' + path
+		uri := LocalPath.uri(path)!
 		os.write_file(path, 'fn unrelated(item int) {}')!
 		mut session := fixture.session('caller', 'other')!
 		mut documents := &session.documents
@@ -1119,25 +1121,23 @@ fn test_import_added_on_disk_or_in_overlay_adds_a_caller() {
 		}
 		after := fixture.query(mut session)!
 		found := after.references(.all)!
-		expected := [
-			'file://' + fixture.root + '/caller/item.v',
-			'file://' + fixture.root + '/dep/item.v',
-			fixture.uri,
-			uri,
-		]
+		base := fixture.root.uri()
+		caller := base + '/caller/item.v'
+		dep := base + '/dep/item.v'
+		expected := [caller, dep, fixture.uri, uri]
 		assert found.map(it.uri) == expected
 	}
 }
 
 fn test_reference_target_positions_and_options_preserve_the_import_closure() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	mut documents := &session.documents
 	session.documents.folders = fixture.folders('caller')!
 	mut store := session.documents.store
-	uri := 'file://' + fixture.root + '/dep/item.v'
+	uri := fixture.root.uri() + '/dep/item.v'
 	content := os.read_file(fixture.root + '/dep/item.v')!
 	store.open(uri, 1, content)!
 	store.open(fixture.uri, 1, fixture.main)!
@@ -1157,7 +1157,7 @@ fn test_reference_target_positions_and_options_preserve_the_import_closure() {
 
 fn test_reference_body_changes_replace_only_the_edited_files_sites() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	mut documents := &session.documents
@@ -1188,11 +1188,11 @@ fn test_reference_body_changes_replace_only_the_edited_files_sites() {
 
 fn test_reference_visibility_changes_rebind_unchanged_consumers() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('caller')!
 	mut documents := &session.documents
 	mut store := session.documents.store
-	uri := 'file://' + fixture.root + '/dep/item.v'
+	uri := fixture.root.uri() + '/dep/item.v'
 	content := 'module dep\npub struct Item {}'
 	id := store.open(uri, 1, content)!
 	before := session.documents.project(store.view(id)!)!
@@ -1213,7 +1213,7 @@ fn test_reference_visibility_changes_rebind_unchanged_consumers() {
 
 fn test_reference_scope_is_reused_when_switching_targets_within_its_inputs() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	dep := 'module dep\npub struct Item {}\npub struct Next {}'
 	consumer := '\nfn use_next(x dep.Next) {}'
 	main := fixture.main + consumer
@@ -1232,8 +1232,8 @@ fn test_reference_scope_is_reused_when_switching_targets_within_its_inputs() {
 	next := ProjectPosition{ ...query, offset: main.index('Next')? }
 	found := next.references(.all)!
 	uris := [
-		'file://' + caller_path,
-		'file://' + fixture.root + '/dep/item.v',
+		LocalPath.uri(caller_path)!,
+		fixture.root.uri() + '/dep/item.v',
 		fixture.uri,
 	]
 	starts := [text.Position{3, 18}, text.Position{2, 11}, text.Position{4, 18}]
@@ -1244,7 +1244,7 @@ fn test_reference_scope_is_reused_when_switching_targets_within_its_inputs() {
 	assert provider.reads.resolved.len == resolved
 	assert query.references(.all)!.len == 3
 	assert provider.reads.resolved.len == resolved
-	shadow_uri := 'file://' + fixture.root + '/caller/shadow.v'
+	shadow_uri := fixture.root.uri() + '/caller/shadow.v'
 	documents.store.open(shadow_uri, 1, 'module caller\nconst dep = 1')!
 	shadowed := next.references(.all)!
 	assert shadowed.map(it.uri) == uris[1..]
@@ -1253,7 +1253,7 @@ fn test_reference_scope_is_reused_when_switching_targets_within_its_inputs() {
 
 fn test_symbol_search_preserves_qualified_names_with_trivia() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	content := 'struct Thing {}\nfn Thing /* gap */ . method() {}'
 	os.write_file(fixture.root + '/main.v', content)!
 	mut session := fixture.session()!
@@ -1267,7 +1267,7 @@ fn test_symbol_search_preserves_qualified_names_with_trivia() {
 
 fn test_bounded_workspace_symbol_search_reuses_resident_files() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
 	session.documents.folders = fixture.folders()!
@@ -1282,7 +1282,7 @@ fn test_bounded_workspace_symbol_search_reuses_resident_files() {
 		assert SymbolModel.search(mut session, '')! == expected
 		assert provider.reads.files.len == 1
 	}
-	old := lsp.WorkspaceFolder{'file://' + fixture.root, 'repo'}
+	old := lsp.WorkspaceFolder{fixture.root.uri(), 'repo'}
 	sub := lsp.WorkspaceFolder{old.uri + '/other', 'other'}
 	uri := sub.uri + '/item.v'
 	mut docs := &session.documents
@@ -1302,7 +1302,7 @@ fn test_bounded_workspace_symbol_search_reuses_resident_files() {
 
 fn test_symbol_summaries_reuse_all_positions_across_queries() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	content := '// commentOnly\nstruct Present {}\nfn next() { absent() }'
 	os.write_file(fixture.root + '/main.v', content)!
 	provider := ObservedWorkspace.system()!
@@ -1317,7 +1317,7 @@ fn test_symbol_summaries_reuse_all_positions_across_queries() {
 	assert table.rows.len == 2
 	assert table.name(0) == 'Present'
 	assert table.name(1) == 'next'
-	base := 'file://' + fixture.root
+	base := fixture.root.uri()
 	dirs := ['caller', 'dep', 'other']
 	assert provider.reads.files == dirs.map('${base}/${it}/item.v')
 	provider.reads.files.clear()
@@ -1339,7 +1339,7 @@ fn test_symbol_summaries_reuse_all_positions_across_queries() {
 
 fn test_closed_symbol_coordinates_match_open_files_across_integer_widths() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	for width in [255, 256, 65535, 65536] {
 		padding := ' '.repeat(width)
 		line := 'struct Outer { /*😀*/ ' + padding + 'value string }'
@@ -1359,12 +1359,12 @@ fn test_closed_symbol_coordinates_match_open_files_across_integer_widths() {
 
 fn test_new_module_input_invalidates_references_without_target_spelling() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	mut session := fixture.session('caller')!
 	mut documents := &session.documents
 	query := fixture.query(mut session)!
 	assert query.references(.all)!.len == 3
-	uri := 'file://' + fixture.root + '/caller/shadow.v'
+	uri := fixture.root.uri() + '/caller/shadow.v'
 	documents.store.open(uri, 1, 'module caller\nconst dep = 1')!
 	assert query.references(.all)!.len == 2
 	documents.close_file(uri)!
@@ -1374,11 +1374,11 @@ fn test_new_module_input_invalidates_references_without_target_spelling() {
 
 fn test_method_visibility_limits_reference_search_to_eligible_modules() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	dir := fixture.root + '/dep'
-	uri := 'file://' + dir + '/item.v'
-	peer := 'file://' + dir + '/peer.v'
-	caller := 'file://' + fixture.root + '/caller/item.v'
+	uri := LocalPath.uri(dir + '/item.v')!
+	peer := LocalPath.uri(dir + '/peer.v')!
+	caller := fixture.root.uri() + '/caller/item.v'
 	declaration := 'module dep\npub struct Item {}\nfn (x Item) hidden() {}' +
 		'\npub fn keep[T](x T) T { return x }'
 	os.write_file(dir + '/item.v', declaration)!
@@ -1411,7 +1411,7 @@ fn test_method_visibility_limits_reference_search_to_eligible_modules() {
 
 fn test_global_receiver_follows_the_active_program_after_entry_edits() {
 	fixture := DemandFixture.new()!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	dep := 'module dep\npub fn read() int { return clock.tick() }'
 	provider := [
 		'module other',
