@@ -2,7 +2,7 @@ module main
 
 import io { Reader, Writer }
 import modules.rpc { Codec, Id, Payload, Request, Response }
-import modules.testkit.io as iokit { Buffer }
+import modules.testkit.streams { Buffer }
 import modules.transport
 import time
 

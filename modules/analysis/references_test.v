@@ -52,10 +52,10 @@ fn test_declaration_reference_selection_does_not_reuse_a_local_cache_entry() {
 fn test_global_references_follow_reads_and_writes_across_modules() {
 	body := 'import lib as _\nfn update() { counter = counter + 1 }'
 	library := '__global counter int'
-	editor, project := semantic.ProjectEditor.open(body, library)!
+	editor, model := semantic.ProjectEditor.open(body, library)!
 	file := editor.library()!
 	at := library.index('counter')?
-	found := project.references(file, at)
+	found := model.references(file, at)
 	uses := found.in_file(editor.app).items
 	starts := [body.index('counter =')?, body.index('counter +')?]
 	assert uses.map(it.range.start) == starts
@@ -85,8 +85,8 @@ struct ReferenceCases {
 }
 
 fn ReferenceCases.from(content string) !ReferenceCases {
-	project, file := ProjectModel.single(content)!
-	return ReferenceCases{project, file, content}
+	model, file := ProjectModel.single(content)!
+	return ReferenceCases{model, file, content}
 }
 
 fn (cases ReferenceCases) check(query string, expected []string) {
@@ -293,37 +293,37 @@ fn test_instantiated_members_use_only_types_at_resolved_calls() {
 		'  forward(mut b)',
 		'}',
 	].join('\n')
-	project, file := ProjectModel.single(content)!
+	model, file := ProjectModel.single(content)!
 	call := content.index('append() }')?
 	first := content.index('append() {}')?
 	second := content.index_after('append() {}', first + 1)?
 	unused := content.index_after('append() {}', second + 1)?
 	for at in [first, second] {
-		hits := project.references(file, at).items
+		hits := model.references(file, at).items
 		assert hits.map(it.range.start) == [at, call]
 	}
-	assert project.references(file, unused).items.len == 1
-	site := project.definition_site(file, call)? as MemberSite
-	symbols := project.members(site).symbols
-	mut targets := symbols.map(project.declared(it)?.selection.start)
+	assert model.references(file, unused).items.len == 1
+	site := model.definition_site(file, call)? as MemberSite
+	symbols := model.members(site).symbols
+	mut targets := symbols.map(model.declared(it)?.selection.start)
 	targets.sort()
 	assert targets == [first, second]
-	root := project.declared(site.body.owner.symbol())?
+	root := model.declared(site.body.owner.symbol())?
 	mut calls := CallHierarchy{ root: root, direction: .outgoing }
-	calls.collect(project)!
+	calls.collect(model)!
 	callees := calls.finish()
 	assert callees.len == 2
 	assert callees.all(it.sites == [site.selection])
 	for symbol in symbols {
-		callee := project.declared(symbol)?
+		callee := model.declared(symbol)?
 		mut callers := CallHierarchy{ root: callee, direction: .incoming }
-		callers.collect(project)!
+		callers.collect(model)!
 		incoming := callers.finish()
 		assert incoming.len == 1
 		assert incoming[0].function.symbol == root.symbol
 		assert incoming[0].sites == [site.selection]
 		name := Identifier.new('push')!
-		if _ := project.rename(symbol, name) {
+		if _ := model.rename(symbol, name) {
 			assert false
 		}
 	}
@@ -372,11 +372,11 @@ fn test_recursive_generic_calls_terminate_and_preserve_receiver_bindings() {
 		'  loop(b.value)',
 		'}',
 	].join('\n')
-	project, file := ProjectModel.single(content)!
+	model, file := ProjectModel.single(content)!
 	at := content.index('read() {}')?
 	visit := content.index('read() }')?
 	loop := content.index('read()\n')?
-	found := project.references(file, at)
+	found := model.references(file, at)
 	assert found.items.map(it.range.start) == [at, visit, loop]
 }
 

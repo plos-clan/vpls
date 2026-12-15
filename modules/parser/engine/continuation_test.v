@@ -96,32 +96,25 @@ fn test_short_recovery_sequences_have_bounded_control_flow() {
 		first := tokens[value % count]
 		second := tokens[value / count % count]
 		third := tokens[value / count / count]
-		verify_recovery_steps('${first} ${second} ${third}')
+		input := Lexed.new('${first} ${second} ${third}')
+		$for variant in EntryPoint.values {
+			EntryPoint(variant.value).check_recovery(input)
+		}
 	}
 }
 
-fn verify_recovery_steps(source string) {
-	input := Lexed.new(source)
-	for entry in [EntryPoint.file, .expression, .type_expression]! {
-		mut p := Parser{ entry: entry }
-		p.reset(input, .record)
-		root := p.builder.start()
-		p.trivia()
-		list := Sequence{ marker: root, kind: .root }
-		mut next := match entry {
-			.file { Dispatch(list) }
-			.expression { Dispatch(Expression{}) }
-			.type_expression { Dispatch(TypeMode.normal) }
-		}
-		mut steps := 0
-		limit := (input.kinds.len + 1) * 64
-		for next !is Finished {
-			assert steps < limit, '${entry}: ${source}'
-			cursor := p.cursor
-			next = next.execute(mut p)
-			assert p.cursor >= cursor
-			steps++
-		}
-		assert p.pending.len == 0
+fn (entry EntryPoint) check_recovery(input &Lexed) {
+	mut p := Parser{ entry: entry }
+	p.reset(input, .record)
+	_, mut next := p.begin()
+	mut steps := 0
+	limit := (input.kinds.len + 1) * 64
+	for next !is Finished {
+		assert steps < limit, '${entry}: ${input.source}'
+		cursor := p.cursor
+		next = next.execute(mut p)
+		assert p.cursor >= cursor
+		steps++
 	}
+	assert p.pending.len == 0
 }

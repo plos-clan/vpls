@@ -93,14 +93,7 @@ fn (mut p Parser) parse[T](input &Lexed) !T {
 fn (mut p Parser) recognize(input &Lexed, output TreeOutput) !Diagnostics {
 	input.control.poll(0)!
 	p.reset(input, output)
-	root := p.builder.start()
-	p.trivia()
-	file := Sequence{ marker: root, kind: .root }
-	first := match p.entry {
-		.file, .declarations { Dispatch(file) }
-		.expression { Expression{} }
-		.type_expression { TypeMode.normal }
-	}
+	root, first := p.begin()
 	p.drive(first)
 	input.control.poll(0)!
 	if p.current() != .eof {
@@ -114,6 +107,18 @@ fn (mut p Parser) recognize(input &Lexed, output TreeOutput) !Diagnostics {
 	p.builder.complete(root, .root)
 	issues := p.diagnostics[..p.diagnostics.len].clone()
 	return Diagnostics{input.diagnostics, issues}
+}
+
+fn (mut p Parser) begin() (Marker, Dispatch) {
+	root := p.builder.start()
+	p.trivia()
+	file := Sequence{ marker: root, kind: .root }
+	first := match p.entry {
+		.file, .declarations { Dispatch(file) }
+		.expression { Expression{} }
+		.type_expression { TypeMode.normal }
+	}
+	return root, first
 }
 
 fn (mut p Parser) reset(input &Lexed, output TreeOutput) {

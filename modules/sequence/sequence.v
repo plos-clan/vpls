@@ -37,15 +37,13 @@ pub fn deduplicate[T](mut values []T) {
 }
 
 @[inline]
-pub fn coalesce[T](mut parts []T, value T) T {
+pub fn coalesce[T](mut parts []T, value T) {
 	mut next := value
 	for parts.len > 0 {
-		last := parts.len - 1
-		next = parts[last].join(next) or { break }
-		parts[last] = T{}
+		next = parts.last().join(next) or { break }
 		parts.delete_last()
 	}
-	return next
+	parts << next
 }
 
 pub type SortedStrings = []string
