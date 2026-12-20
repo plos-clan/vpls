@@ -1,8 +1,8 @@
 module formatting
 
+import modules.vfs { Path }
 import modules.hir { Span }
 import modules.lexer { Scanner }
-import modules.project { LocalPath }
 import modules.task { Control }
 import modules.text { Replacement, Snapshot }
 
@@ -13,7 +13,7 @@ pub:
 }
 
 pub fn Document.path(uri string) ?string {
-	local := LocalPath.from_uri(uri) or { return 'source.v' }
+	local := Path.from_uri(uri) or { return 'source.v' }
 	return if local.contains('_vfmt_off') { none } else { string(local) }
 }
 

@@ -93,15 +93,7 @@ fn StructureReports.resolve_link(mut s Session, request Call) !Payload {
 	expected := view.text.range(path.start, path.last.end, encoding)!
 	if range != expected { return invalid }
 	local := WorkspaceRead.local(mut d)
-	graph := if local.graph.membership(view.uri).context() != none {
-		local.graph.WorkspaceGraph
-	} else {
-		input := local.discover(view.uri)!
-		input.graph()
-	}
-	target := graph.import_uri(view.uri, path.borrowed_text()) or {
-		return Fault{.request_failed, 'import target is unavailable'}
-	}
+	target := local.import_uri(view.uri, path.borrowed_text())!
 	resolved := DocumentLink[Range]{range, target, anchor, link.tooltip}
 	return Payload.from(resolved)
 }

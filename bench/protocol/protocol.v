@@ -1,9 +1,8 @@
 module main
 
-import io { Reader, Writer }
 import modules.rpc { Codec, Id, Payload, Request, Response }
 import modules.testkit.streams { Buffer }
-import modules.transport
+import modules.transport { Stream }
 import time
 
 fn (b Benchmark) run_protocol() ! {
@@ -66,10 +65,7 @@ fn (b Benchmark) encode_batch(response Response) int {
 fn (b Benchmark) framing(body string) !i64 {
 	frame := 'Content-Length: ${body.len}\r\n\r\n${body}'
 	buffer := &Buffer{ input: frame.repeat(b.iterations).bytes() }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	config := transport.Config{ input: input, output: output }
-	mut stream := transport.Stream.new(config)!
+	mut stream := Stream.new(buffer, buffer)
 	watch := time.new_stopwatch()
 	for _ in 0 .. b.iterations {
 		if stream.receive()! != body {

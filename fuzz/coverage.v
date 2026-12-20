@@ -8,8 +8,6 @@ import math.bits { trailing_zeros_64 }
 __global execution_start &u8
 __global execution_size int
 
-type Features = []int
-
 struct ExecutionCoverage {
 mut:
 	counters []u64
@@ -40,7 +38,7 @@ fn ExecutionCoverage.begin() {
 }
 
 @[direct_array_access]
-fn (mut c ExecutionCoverage) count(word int, hits u64, mut new Features) {
+fn (mut c ExecutionCoverage) count(word int, hits u64, mut new []int) {
 	mut mask := hits
 	for mask != 0 {
 		bit := word * 64 + trailing_zeros_64(mask)
@@ -51,7 +49,7 @@ fn (mut c ExecutionCoverage) count(word int, hits u64, mut new Features) {
 }
 
 @[direct_array_access]
-fn (mut c ExecutionCoverage) observe(mut fresh Features) {
+fn (mut c ExecutionCoverage) observe(mut fresh []int) {
 	if c.counters.len == 0 { return }
 	unsafe { C.memcpy(c.counters.data, execution_start, execution_size) }
 	low_bits := u64(0x7f7f7f7f7f7f7f7f)
@@ -66,7 +64,7 @@ fn (mut c ExecutionCoverage) observe(mut fresh Features) {
 	}
 }
 
-fn (c &ExecutionCoverage) rarity(features Features) u64 {
+fn (c &ExecutionCoverage) rarity(features []int) u64 {
 	mut least := max_u64
 	for bit in features {
 		frequency := c.hits[bit]

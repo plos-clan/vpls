@@ -20,15 +20,27 @@ import modules.rpc {
 }
 import modules.task { Control }
 import modules.vfs
-import modules.project { WorkspaceInputs, RenamePlan, PathRenames }
+import modules.project {
+	ImportContext,
+	ImportLookup,
+	SourceInputs,
+	RenameContexts,
+	RenameQuery,
+	WorkspaceInputs,
+	RenamePlan,
+	PathRenames,
+}
 
 pub interface WorkspaceSource {
-	project.PathResolver
+	project.EntryResolver
+	workers int
 
 	read(uri string) !string
 	run_file(uri string) !project.RunFile
-	imports(uri string, inputs project.ImportInputs) !project.ImportLookup
+	import_context(uri string) !ImportContext
+	imports(context ImportContext, inputs SourceInputs) !ImportLookup
 	discover(input WorkspaceInputs) !project.Workspace
+	rename_contexts(q RenameQuery, input WorkspaceInputs) !RenameContexts
 	rename_files(moves PathRenames, input WorkspaceInputs) !RenamePlan
 }
 
@@ -269,8 +281,9 @@ fn (mut s Session) configure(params lsp.InitializeParams) !ServerCapabilities {
 	s.versioned_edits = edits.document_changes
 	folding := document.folding_range.options()!
 	tokens := client.tokens()!
-	folders := project.WorkspaceRoots{}.update(params.roots(), [])!
-	s.documents.folders = folders.after
+	delta := project.Folders{ added: params.roots() }
+	mut d := &s.documents
+	d.folders = d.folders.update(d.workspace_source, delta)!
 	s.completion_options = document.completion.options()
 	s.fold_options = folding
 	s.outline_options = document.document_symbol.options()
@@ -316,32 +329,17 @@ fn (mut s Session) configure(params lsp.InitializeParams) !ServerCapabilities {
 	}
 }
 
-fn (s &Session) watch_workspace() Action {
-	if !s.watch_files {
-		return Silent{}
-	}
-	watcher := lsp.FileSystemWatcher{'**/{*.v,v.mod,.v.mod.stop}'}
-	options := lsp.FileWatchOptions{[watcher]}
-	registration := lsp.Registration{
-		id:               'workspace-files'
-		method:           'workspace/didChangeWatchedFiles'
-		register_options: options
-	}
-	params := lsp.RegistrationParams{[registration]}
-	return Request{
-		id:     'workspace-files'
-		method: 'client/registerCapability'
-		params: Payload.from(params)
-	}
-}
-
 fn (mut s Session) acknowledged(response Response) Action {
 	id := response.id or { return Silent{} }
 	if id !is string { return Silent{} }
-	if id != 'workspace-files' {
+	if id != lsp.workspace_files.id {
 		return s.refresh.acknowledge(id, response)
 	}
+	if !s.watch_files || s.state != .running { return Silent{} }
+	s.watch_files = false
 	if response.outcome !is RemoteError {
+		roots := s.documents.folders.paths
+		s.documents.directories = &project.DirectoryCache{ watched: roots }
 		return Silent{}
 	}
 	detail := response.outcome.message
@@ -357,7 +355,11 @@ fn (mut s Session) notification(note Notification) Action {
 	}
 	if note.method == 'initialized' && s.state == .initializing {
 		s.state = .running
-		return s.watch_workspace()
+		if !s.watch_files { return Silent{} }
+		watch := lsp.workspace_files
+		params := lsp.RegistrationParams{[watch]}
+		body := Payload.from(params)
+		return Request{watch.id, 'client/registerCapability', body}
 	}
 	if s.state != .running {
 		return Silent{}

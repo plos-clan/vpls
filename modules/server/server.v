@@ -9,7 +9,7 @@ pub interface Connection {
 mut:
 	receive() !string
 	send(parts ...string) !
-	stop()
+	stop() !
 }
 
 struct Outbox {
@@ -56,12 +56,26 @@ pub fn (mut s Server) run() !int {
 	mut messages := &Mailbox{ limit: s.max_pending_bytes }
 	receiver := spawn messages.read(s.codec, s.wire)
 	defer {
-		messages.stop()
-		if active := s.active { active.worker.wait() }
-		s.wire.stop()
 		receiver.wait()
+		if active := s.active { active.worker.wait() }
 		messages.ready.destroy()
 	}
+	mut failure := ?IError(none)
+	code := s.serve(mut messages) or {
+		failure = err
+		1
+	}
+	messages.stop()
+	s.wire.stop() or {
+		cause := failure or { return err }
+		message := '${cause.msg()} (${err.msg()})'
+		return error_with_code(message, cause.code())
+	}
+	if failed := failure { return failed }
+	return code
+}
+
+fn (mut s Server) serve(mut messages Mailbox) !int {
 	for {
 		result := s.dispatch(mut messages)!
 		if result is Exit { return result.code }
@@ -76,7 +90,8 @@ fn (mut s Server) maintain(mut messages Mailbox) ! {
 	mut d := &s.session.documents
 	version := WorkspaceVersion.of(d)
 	publications := d.publications(version)
-	warm := d.folders.len > 0 && s.indexed != ?WorkspaceVersion(version)
+	changed := s.indexed != ?WorkspaceVersion(version)
+	warm := changed && d.folders.paths.len > 0
 	if !warm && publications == none { return }
 	token := messages.idle() or { return }
 	d.files.cancel_with(token)

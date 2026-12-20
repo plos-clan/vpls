@@ -1,8 +1,9 @@
 module project
 
 import os
+import modules.host { Disk }
 import modules.testkit.io { Memory, TempDir }
-import modules.vfs { Store }
+import modules.vfs { Path, Store }
 
 fn test_workspace_capture_selection_install_and_refresh() {
 	listing := {
@@ -81,7 +82,7 @@ fn test_workspace_uris_escape_paths_and_invalid_text_is_atomic() {
 		'/src #中/b.v':   'struct Valid {}'
 	}
 	mut fs := Memory{ directories: listing, contents: contents }
-	fs.directories['/'] = fs.directories.keys().map(it.all_after_last('/'))
+	fs.directories['/'] = fs.directories.keys().map(Path(it).name())
 	config := BuildConfig.from_platform('linux', 'amd64')!
 	discovery := Discovery{ fs: &fs, config: config }
 	loaded := discovery.discover(directories: ['/src #中'])!
@@ -99,34 +100,17 @@ fn test_workspace_uris_escape_paths_and_invalid_text_is_atomic() {
 	assert store.view(id)! == before
 }
 
-fn test_workspace_uri_conversion_preserves_escaped_paths() {
-	cases := {
-		'file:///a//b/../c':              '/a/c'
-		'file:///a/.hidden/d.e-f_~':      '/a/.hidden/d.e-f_~'
-		'file:///tmp/a%20b':              '/tmp/a b'
-		'file://localhost/tmp/%E4%B8%AD': '/tmp/中'
-		'file:///tmp/a%23b%25':           '/tmp/a#b%'
-	}
-	for uri, path in cases {
-		assert LocalPath.from_uri(uri)! == path
-	}
-}
-
-fn test_workspace_uri_rejects_remote_relative_and_invalid_paths() {
-	cases := [
-		'untitled:workspace',
-		'https://host/project',
-		'file://remote/project',
-		'file:relative',
-		'file:///tmp/%00',
-		'file:///tmp/%zz',
-		'file:///tmp?query=1',
-		'file:///tmp#fragment',
-	]
-	for uri in cases {
-		LocalPath.from_uri(uri) or { continue }
-		assert false, uri
-	}
+fn test_rename_projects_children_of_a_volume_root() {
+	root := Path.from_uri('file:///C:/')!
+	file := Path.from_uri('file:///C:/main.v')!
+	scope := WorkspaceRoots.new({
+		'file:///C:/': root
+	})
+	assert scope.paths.includes(file)
+	mut moves := PathMapping{}
+	moves[root] = '/D:/src'
+	assert moves.project(file) == '/D:/src/main.v'
+	assert moves.project('/D:/main.v') == '/D:/main.v'
 }
 
 fn test_source_roots_preserve_identity_after_deletion_through_aliases() {
@@ -134,31 +118,34 @@ fn test_source_roots_preserve_identity_after_deletion_through_aliases() {
 	defer { root.remove() }
 	os.mkdir_all(root + '/actual dir')!
 	os.symlink(root + '/actual dir', root + '/alias')!
-	alias := LocalPath.uri(root + '/alias')!
-	directory := DirectoryListing.read(Disk{}, LocalPath.from_uri(alias)!)!
-	scope := SourceRoot(directory.path)
+	alias := root.uri() + '/alias'
+	location := Path.from_uri(alias)!
+	directory := DirectoryListing.read(Disk{}, location)!
+	scope := directory.path
 	config := BuildConfig.from_platform('linux', 'amd64')!
 	resolver := Discovery.new(Disk{}, config, [])!
 	uri := alias + '/missing%20file.v'
-	canonical := LocalPath.canonical(uri, resolver)!
-	assert scope.contains(LocalPath.from_uri(canonical)!)
-	assert canonical == LocalPath.uri(root + '/actual dir/missing file.v')!
-	os.write_file(root + '/actual dir/missing file.v', 'struct Item {}')!
-	assert LocalPath.canonical(uri, resolver)! == canonical
-	os.rm(root + '/actual dir/missing file.v')!
-	assert LocalPath.canonical(uri, resolver)! == canonical
-	hidden := LocalPath.canonical(alias + '/%2ehidden/file.v', resolver)!
-	assert scope.contains(LocalPath.from_uri(hidden)!)
-	assert !scope.contains(root + '/actual dir-sibling/file.v')
+	canonical := Path.canonical(uri, resolver)!
+	assert scope.encloses(Path.from_uri(canonical)!)
+	file := root + '/actual dir/missing file.v'
+	assert canonical == TempDir.file_uri(file)!
+	os.write_file(file, 'struct Item {}')!
+	assert Path.canonical(uri, resolver)! == canonical
+	os.rm(file)!
+	assert Path.canonical(uri, resolver)! == canonical
+	hidden := Path.canonical(alias + '/%2ehidden/file.v', resolver)!
+	assert scope.encloses(Path.from_uri(hidden)!)
+	sibling := Disk.virtual(root + '/actual dir-sibling/file.v')
+	assert !scope.encloses(sibling)
 }
 
 fn test_missing_relative_path_keeps_its_first_component() {
 	name := 'vpls-missing-${os.getpid()}/file.v'
 	config := BuildConfig.from_platform('linux', 'amd64')!
 	env := Discovery.new(Disk{}, config, [])!
-	canonical := LocalPath.uri(env.resolve_path(name)!)!
+	canonical := env.resolve_path(name)!.uri()!
 	expected := os.join_path_single(os.real_path('.'), name)
-	assert canonical == LocalPath.uri(expected)!
+	assert canonical == TempDir.file_uri(expected)!
 }
 
 fn test_directory_identity_distinguishes_files_links_and_directory_cycles() {
@@ -176,15 +163,16 @@ fn test_directory_identity_distinguishes_files_links_and_directory_cycles() {
 	os.symlink(root + '/src', root + '/src/again')!
 	fs := Disk{}
 	config := BuildConfig.from_platform('linux', 'amd64')!
-	listing := DirectoryListing.read(fs, root + '/alias')!
-	first := LocalPath.uri(root + '/src/first.v')!
-	second := LocalPath.uri(root + '/other/second.v')!
+	alias := Disk.virtual(root + '/alias')
+	listing := DirectoryListing.read(fs, alias)!
+	first := TempDir.file_uri(root + '/src/first.v')!
+	second := TempDir.file_uri(root + '/other/second.v')!
 	assert listing.sources(config)! == [first, second]
 	file_link := EntryKind.file | .link
 	directory_link := EntryKind.directory | .link
-	assert fs.kind(root + '/src/linked.v')! == file_link
-	assert fs.kind(root + '/src/folder.v')! == directory_link
+	assert fs.kind(Disk.virtual(root + '/src/linked.v'))! == file_link
+	assert fs.kind(Disk.virtual(root + '/src/folder.v'))! == directory_link
 	os.symlink(root + '/missing.v', root + '/src/broken.v')!
-	changed := DirectoryListing.read(fs, root + '/alias')!
+	changed := DirectoryListing.read(fs, alias)!
 	assert changed.sources(config)! == [first, second]
 }

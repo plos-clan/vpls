@@ -6,49 +6,45 @@ import modules.lsp { Location }
 import modules.rpc { Payload, RemoteError }
 import modules.testkit.io { TempDir }
 import modules.testkit.protocol { Client }
-import net.urllib
 import os
 
 fn test_discovered_project_navigation_refresh_and_failed_capture() {
-	root := @VMODROOT + '/build/discovery_${os.getpid()} #中'
+	root := TempDir.create('discovery #中')!
 	os.mkdir_all(root + '/src/pkg/api')!
-	defer {
-		os.rmdir_all(root) or { panic(err) }
-	}
+	defer { root.remove() }
 	manifest := "Module { name: 'application' base_url: 'src' }"
 	os.write_file(root + '/v.mod', manifest)!
 	app := root + '/src/main.v'
 	item := root + '/src/pkg/api/item.v'
 	os.write_file(app, 'import pkg.api as lib\nfn f() lib.Item {}')!
 	os.write_file(item, 'pub struct Item {}')!
-	root_url := urllib.URL{ scheme: 'file', path: root }
-	mut client := Client.workspace(root_url.str())!
-	app_url := urllib.URL{ scheme: 'file', path: app }
-	item_url := urllib.URL{ scheme: 'file', path: item }
-	params := '{"textDocument":{"uri":${json2.encode(app_url.str())}},' +
+	mut client := Client.workspace(root.uri())!
+	app_uri := TempDir.file_uri(app)!
+	item_uri := TempDir.file_uri(item)!
+	params := '{"textDocument":{"uri":${json2.encode(app_uri)}},' +
 		'"position":{"line":1,"character":11}}'
 	response := client.request('textDocument/definition', params)!
 	locations := (response.outcome as Payload).decode[[]Location]()!
 	assert locations.len == 1
-	assert locations[0].uri == item_url.str()
-	id := client.store.id(app_url.str())?
+	assert locations[0].uri == item_uri
+	id := client.store.id(app_uri)?
 	before := client.store.view(id)!
-	assert client.open(item_url.str(), 1, 'pub struct Item {}')! is Silent
+	assert client.open(item_uri, 1, 'pub struct Item {}')! is Silent
 	os.write_file(item, 'struct Item {}')!
-	changed := '{"changes":[{"uri":${json2.encode(item_url.str())},"type":2}]}'
+	changed := '{"changes":[{"uri":${json2.encode(item_uri)},"type":2}]}'
 	client.notify('workspace/didChangeWatchedFiles', changed)!
 	masked := client.request('textDocument/definition', params)!
 	assert masked.encode() == response.encode()
-	close := '{"textDocument":{"uri":${json2.encode(item_url.str())}}}'
+	close := '{"textDocument":{"uri":${json2.encode(item_uri)}}}'
 	assert client.notify('textDocument/didClose', close)! is Silent
 	hidden := client.request('textDocument/definition', params)!
 	assert (hidden.outcome as Payload).to_json() == 'null'
 	broken_path := root + '/src/pkg/api/broken.v'
 	os.write_file(broken_path, [u8(0xff)].bytestr())!
-	current_id := client.store.id(app_url.str())?
+	current_id := client.store.id(app_uri)?
 	committed := client.store.view(current_id)!
-	broken_url := urllib.URL{ scheme: 'file', path: broken_path }
-	broken := '{"changes":[{"uri":${json2.encode(broken_url.str())},"type":1}]}'
+	broken_uri := TempDir.file_uri(broken_path)!
+	broken := '{"changes":[{"uri":${json2.encode(broken_uri)},"type":1}]}'
 	result := client.notify('workspace/didChangeWatchedFiles', broken)!
 	assert result is Silent
 	invalid := client.request('textDocument/definition', params)!
@@ -57,15 +53,15 @@ fn test_discovered_project_navigation_refresh_and_failed_capture() {
 	assert before.text.content == committed.text.content
 	os.rm(broken_path)!
 	os.write_file(app, 'import newlib as lib\nfn f() lib.Item {}')!
-	app_uri := json2.encode(app_url.str())
-	changed_app := '{"changes":[{"uri":${app_uri},"type":2}]}'
+	encoded := json2.encode(app_uri)
+	changed_app := '{"changes":[{"uri":${encoded},"type":2}]}'
 	client.notify('workspace/didChangeWatchedFiles', changed_app)!
 	missing := client.request('textDocument/definition', params)!
 	assert (missing.outcome as Payload).to_json() == 'null'
 	os.mkdir(root + '/src/newlib')!
 	os.write_file(root + '/src/newlib/item.v', 'pub struct Item {}')!
-	new_url := urllib.URL{ scheme: 'file', path: root + '/src/newlib/item.v' }
-	created := '{"changes":[{"uri":${json2.encode(new_url.str())},"type":1}]}'
+	new_uri := TempDir.file_uri(root + '/src/newlib/item.v')!
+	created := '{"changes":[{"uri":${json2.encode(new_uri)},"type":1}]}'
 	client.notify('workspace/didChangeWatchedFiles', created)!
 	found := client.request('textDocument/definition', params)!
 	assert (found.outcome as Payload).decode[[]Location]()!.len == 1
@@ -109,8 +105,8 @@ fn test_manifest_member_changes_update_symbols_and_reverse_dependencies() {
 	os.write_file(root + '/main.v', 'import api\nfn main() { _ = api.Item{} }')!
 	os.write_file(api + '/api.v', 'module api\npub struct Item {}')!
 	os.write_file(tool + '/cli.v', 'import app.api\nfn tool(x api.Item) {}')!
-	uri := urllib.URL{ scheme: 'file', path: root }.str()
-	member := urllib.URL{ scheme: 'file', path: tool + '/cli.v' }.str()
+	uri := TempDir.file_uri(root)!
+	member := TempDir.file_uri(tool + '/cli.v')!
 	mut client := Client.workspace(uri)!
 	document := uri + '/api/api.v'
 	query := '{"textDocument":{"uri":"${document}"},' +

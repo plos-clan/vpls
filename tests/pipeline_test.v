@@ -1,11 +1,10 @@
 module main
 
 import modules.testkit.protocol
-import io { Reader, Writer }
 import modules.rpc { Codec, Id, Payload, RemoteError, Response }
 import modules.server { Server, Session }
 import modules.testkit.streams { Buffer }
-import modules.transport
+import modules.transport { Stream }
 import modules.vfs { Store }
 
 fn test_pipeline_recovers_after_invalid_json() {
@@ -27,19 +26,13 @@ fn test_pipeline_recovers_after_invalid_json() {
 		read_size:  3
 		write_size: 2
 	}
-	input := Reader(buffer)
-	output := Writer(buffer)
-	config := transport.Config{ input: input, output: output }
-	connection := transport.Stream.new(config)!
+	connection := Stream.new(buffer, buffer)
 	store := &Store{}
 	session := Session.new(store, protocol.Workspace{ store: store })
 	mut app := Server.new(connection, Codec{}, session)
 	assert app.run()! == 0
 	responses := &Buffer{ input: buffer.output }
-	reader := Reader(responses)
-	writer := Writer(responses)
-	reply_config := transport.Config{ input: reader, output: writer }
-	mut replies := transport.Stream.new(reply_config)!
+	mut replies := Stream.new(responses, responses)
 	first := Codec{}.decode(replies.receive()!)! as Response
 	error := first.outcome as RemoteError
 	assert error.code == int(rpc.Code.parse_error)

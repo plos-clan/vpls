@@ -1,12 +1,57 @@
 module host
 
-import modules.task.process
+import modules.stdio
+import modules.vfs { Path }
 import modules.task { Control }
 import modules.formatting { DocumentFormatter, Document }
-import modules.project { BuildConfig, Directory, Discovery, Disk }
+import modules.project { BuildConfig, Directory, Discovery }
 import os
 import rand
+import runtime
 import strings
+import v.pref { host_arch }
+
+@[noinit]
+pub struct Toolchain {
+pub:
+	workspace Discovery
+	formatter ?DocumentFormatter
+}
+
+pub fn Toolchain.system() !Toolchain {
+	name := os.getenv_opt('VPLS_VEXE') or { 'v' }
+	modules := os.getenv_opt('VMODULES') or {
+		os.join_path_single(os.home_dir(), '.vmodules')
+	}
+	return Toolchain.load(name, os.getenv_opt('VLIB'), modules)
+}
+
+fn Toolchain.load(name string, vlib ?string, modules string) !Toolchain {
+	compiler := Compiler.find(name)
+	config := BuildConfig.from_platform(os.user_os(), host_arch())!
+	mut roots := []Path{}
+	mut implicit := []Directory{}
+	if lib := Library.select(compiler, vlib) {
+		roots << Disk.virtual(lib.root)
+		if dir := lib.builtin {
+			path := Disk{}.canonical(Disk.virtual(dir))!
+			implicit << Directory{'builtin', path}
+		}
+	}
+	for path in modules.split(os.path_delimiter) {
+		root := os.expand_tilde_to_home(path)
+		if root == '' || !os.is_dir(root) { continue }
+		roots << Disk.virtual(root)
+	}
+	env := Discovery.new(Disk{}, config, roots)!
+	workspace := Discovery{
+		...env
+		implicit: implicit
+		workers:  int_min(runtime.nr_jobs(), runtime.nr_cpus())
+	}
+	formatter := if v := compiler { DocumentFormatter(v) } else { none }
+	return Toolchain{workspace, formatter}
+}
 
 type Compiler = string
 
@@ -21,14 +66,40 @@ fn (v Compiler) library() ?Library {
 	mut path := string(v)
 	mut links := map[string]bool{}
 	for os.is_link(path) {
-		dir := os.real_path(os.dir(path))
+		dir := os.real_path(os.parent_dir(path))
 		if local := Library.at(dir) { return local }
 		if path in links { return none }
 		links[path] = true
 		path = os.readlink(path) or { break }
 		if !os.is_abs_path(path) { path = os.join_path_single(dir, path) }
 	}
-	return Library.installed(os.real_path(path))
+	driver := Compiler(os.real_path(path))
+	mut dir := os.parent_dir(driver)
+	if local := Library.at(dir) { return local }
+	if packaged := driver.packaged_library(dir) { return packaged }
+	for dir != '' {
+		if os.is_file(os.join_path_single(dir, 'v.mod')) { break }
+		stop := os.join_path_single(dir, '.v.mod.stop')
+		if os.exists(stop) { return none }
+		dir = os.parent_dir(dir)
+	}
+	if dir == '' { return none }
+	lib := Library.at(dir)?
+	if lib.builtin == none { return none }
+	return lib
+}
+
+fn (driver Compiler) packaged_library(dir string) ?Library {
+	if os.file_name(dir) != 'bin' { return none }
+	name := $if windows { 'v.exe' } $else { 'v' }
+	entry := os.join_path_single(dir, name)
+	if driver != entry && os.is_file(entry) {
+		same := os.same_file(driver, entry) or { false }
+		if !same { return none }
+	}
+	prefix := os.parent_dir(dir)
+	if checkout := Library.at(prefix) { return checkout }
+	return Library.at(os.join_path_single(prefix, 'lib'))
 }
 
 pub fn (v Compiler) format(document Document, control Control) !string {
@@ -48,101 +119,35 @@ pub fn (v Compiler) format(document Document, control Control) !string {
 	environment['VTMP'] = folder
 	mut args := ['fmt', '-no-migrate-json2']
 	if script { args << path }
-	command := process.Command{
+	command := stdio.Command{
 		program:     v
 		args:        args
 		environment: environment
-		stdin_path:  if script { none } else { path }
+		stdin_path:  if script { os.path_devnull } else { path }
 	}
 	mut output := strings.new_builder(source.len)
 	command.run(control, output.write_string)!
 	return output.str()
 }
 
-type Library = string
-
-fn Library.at(root string) ?Library {
-	path := os.join_path_single(root, 'vlib')
-	if !os.is_dir(path) { return none }
-	return Library(path)
-}
-
-fn Library.packaged(driver string) ?Library {
-	dir := os.dir(driver)
-	if os.file_name(dir) != 'bin' { return none }
-	name := $if windows { 'v.exe' } $else { 'v' }
-	entry := os.join_path_single(dir, name)
-	if driver != entry && os.is_file(entry) {
-		same := os.same_file(driver, entry) or { false }
-		if !same { return none }
-	}
-	prefix := os.dir(dir)
-	if checkout := Library.at(prefix) { return checkout }
-	return Library.at(os.join_path_single(prefix, 'lib'))
-}
-
-fn Library.installed(driver string) ?Library {
-	dir := os.dir(driver)
-	if local := Library.at(dir) { return local }
-	if packaged := Library.packaged(driver) { return packaged }
-	mut root := dir
-	for root != '' {
-		if os.is_file(os.join_path_single(root, 'v.mod')) {
-			lib := Library.at(root)?
-			if os.is_dir(os.join_path_single(lib, 'builtin')) { return lib }
-			return none
-		}
-		if os.exists(os.join_path_single(root, '.v.mod.stop')) { break }
-		root = os.parent_dir(root)
-	}
-	return none
+@[noinit]
+struct Library {
+	root    string
+	builtin ?string
 }
 
 fn Library.select(compiler ?Compiler, override ?string) ?Library {
-	if path := override {
-		root := os.expand_tilde_to_home(path)
-		if root == '' || !os.is_dir(root) { return none }
-		return Library(root)
-	}
-	driver := compiler?
-	return driver.library()
+	if override == none { return compiler?.library() }
+	return Library.open(os.expand_tilde_to_home(override))
 }
 
-@[noinit]
-pub struct Toolchain {
-pub:
-	workspace Discovery
-	formatter ?DocumentFormatter
+fn Library.open(root string) ?Library {
+	if root == '' || !os.is_dir(root) { return none }
+	dir := os.join_path_single(root, 'builtin')
+	builtin := if os.is_dir(dir) { dir } else { none }
+	return Library{root, builtin}
 }
 
-pub fn Toolchain.system() !Toolchain {
-	name := os.getenv_opt('VPLS_VEXE') or { 'v' }
-	compiler := Compiler.find(name)
-	library := Library.select(compiler, os.getenv_opt('VLIB'))
-	workspace := Toolchain.workspace(library)!
-	formatter := if v := compiler { DocumentFormatter(v) } else { none }
-	return Toolchain{workspace, formatter}
-}
-
-fn Toolchain.workspace(selected ?Library) !Discovery {
-	config := BuildConfig.from_platform(os.user_os(), os.uname().machine)!
-	mut roots := []string{}
-	mut implicit := []Directory{}
-	if library := selected {
-		roots << string(library)
-		builtin := os.join_path_single(library, 'builtin')
-		if os.is_dir(builtin) {
-			implicit << Directory{'builtin', os.real_path(builtin)}
-		}
-	}
-	modules := os.getenv_opt('VMODULES') or {
-		os.join_path_single(os.home_dir(), '.vmodules')
-	}
-	for path in modules.split(os.path_delimiter) {
-		root := os.expand_tilde_to_home(path)
-		if root == '' || !os.is_dir(root) { continue }
-		roots << root
-	}
-	env := Discovery.new(Disk{}, config, roots)!
-	return Discovery{ ...env, implicit: implicit }
+fn Library.at(prefix string) ?Library {
+	return Library.open(os.join_path_single(prefix, 'vlib'))
 }

@@ -1,7 +1,7 @@
 module transport
 
 import modules.testkit.streams { Buffer }
-import io { Reader, Writer }
+import io
 
 fn test_fragmentation_and_coalescing() {
 	bodies := ['{}', '', '中文😀', 'a\x00b', 'x'.repeat(20000)]
@@ -14,10 +14,7 @@ fn test_fragmentation_and_coalescing() {
 			input:     wire.bytes()
 			read_size: size
 		}
-		input := Reader(buffer)
-		output := Writer(buffer)
-		config := Config{ input: input, output: output }
-		mut stream := Stream.new(config)!
+		mut stream := Stream.new(buffer, buffer)
 		mut received := []string{cap: bodies.len}
 		for _ in bodies {
 			received << stream.receive()!
@@ -34,10 +31,7 @@ fn test_fragmentation_and_coalescing() {
 
 fn test_short_writes_and_exact_byte_length() {
 	mut buffer := &Buffer{ write_size: 1 }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	config := Config{ input: input, output: output }
-	mut stream := Stream.new(config)!
+	mut stream := Stream.new(buffer, buffer)
 	stream.send('中文😀')!
 	assert buffer.output.bytestr() == 'Content-Length: 10\r\n\r\n中文😀'
 }
@@ -46,10 +40,7 @@ fn test_every_truncated_frame_prefix() {
 	wire := 'Content-Length: 3\r\n\r\nabc'
 	for end in 0 .. wire.len {
 		buffer := &Buffer{ input: wire[..end].bytes() }
-		input := Reader(buffer)
-		output := Writer(buffer)
-		config := Config{ input: input, output: output }
-		mut stream := Stream.new(config)!
+		mut stream := Stream.new(buffer, buffer)
 		stream.receive() or {
 			assert (err is io.Eof) == (end == 0)
 			continue
@@ -84,10 +75,7 @@ fn test_invalid_headers() {
 	for header in headers {
 		wire := header + '\r\n\r\nx'
 		buffer := &Buffer{ input: wire.bytes() }
-		input := Reader(buffer)
-		output := Writer(buffer)
-		config := Config{ input: input, output: output }
-		mut stream := Stream.new(config)!
+		mut stream := Stream.new(buffer, buffer)
 		if _ := stream.receive() {
 			assert false, header
 		}
@@ -98,11 +86,8 @@ fn test_header_case_whitespace_and_extensions() {
 	wire := 'cOnTeNt-LeNgTh:\t2 \r\nX-Trace: a:b\r\n' +
 		'Content-Type: application/vscode-jsonrpc; charset="UTF-8"\r\n\r\n{}'
 	buffer := &Buffer{ input: wire.bytes() }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	limits := Limits{ buffer_bytes: 1 }
-	config := Config{ input: input, output: output, limits: limits }
-	mut stream := Stream.new(config)!
+	limits := Limits.new(wire.len, 2, 1)!
+	mut stream := Stream.new(buffer, buffer, limits)
 	assert stream.receive()! == '{}'
 }
 
@@ -110,10 +95,7 @@ fn test_content_type_does_not_restrict_valid_media_types() {
 	wire := 'Content-Length: 2\r\n' +
 		'Content-Type: application/json; charset=utf-8\r\n\r\n{}'
 	buffer := &Buffer{ input: wire.bytes() }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	config := Config{ input: input, output: output }
-	mut stream := Stream.new(config)!
+	mut stream := Stream.new(buffer, buffer)
 	assert stream.receive()! == '{}'
 }
 
@@ -121,14 +103,8 @@ fn test_limits_at_boundaries() {
 	wire := 'Content-Length: 1\r\n\r\na'
 	for extra in [-1, 0] {
 		buffer := &Buffer{ input: wire.bytes() }
-		limits := Limits{
-			header_bytes:  wire.len - 1 + extra
-			content_bytes: 1
-		}
-		input := Reader(buffer)
-		output := Writer(buffer)
-		config := Config{ input: input, output: output, limits: limits }
-		mut stream := Stream.new(config)!
+		limits := Limits.new(wire.len - 1 + extra, 1, wire.len)!
+		mut stream := Stream.new(buffer, buffer, limits)
 		body := stream.receive() or {
 			assert extra == -1
 			continue
@@ -152,10 +128,7 @@ fn (mut _ Broken) write(_ []u8) !int {
 }
 
 fn test_io_errors_are_not_eof() {
-	input := Reader(Broken{})
-	output := Writer(Broken{})
-	config := Config{ input: input, output: output }
-	mut stream := Stream.new(config)!
+	mut stream := Stream.new(Broken{}, Broken{})
 	if _ := stream.receive() {
 		assert false
 	} else {
@@ -171,10 +144,7 @@ fn test_io_errors_are_not_eof() {
 
 fn test_nonprogressing_reader_is_not_eof() {
 	buffer := &Buffer{ input: 'x'.bytes(), read_size: 0 }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	config := Config{ input: input, output: output }
-	mut stream := Stream.new(config)!
+	mut stream := Stream.new(buffer, buffer)
 	if _ := stream.receive() {
 		assert false
 	} else {
@@ -185,11 +155,8 @@ fn test_nonprogressing_reader_is_not_eof() {
 fn test_received_text_survives_buffer_reuse() {
 	wire := 'Content-Length: 3\r\n\r\nabcContent-Length: 3\r\n\r\nxyz'
 	buffer := &Buffer{ input: wire.bytes(), read_size: 1 }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	limits := Limits{ buffer_bytes: 1 }
-	config := Config{ input: input, output: output, limits: limits }
-	mut stream := Stream.new(config)!
+	limits := Limits.new(wire.len, 3, 1)!
+	mut stream := Stream.new(buffer, buffer, limits)
 	first := stream.receive()!
 	assert stream.receive()! == 'xyz'
 	assert first == 'abc'
@@ -197,10 +164,7 @@ fn test_received_text_survives_buffer_reuse() {
 
 fn test_nonprogressing_writer_is_rejected() {
 	buffer := &Buffer{ write_size: 0 }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	config := Config{ input: input, output: output }
-	mut stream := Stream.new(config)!
+	mut stream := Stream.new(buffer, buffer)
 	if _ := stream.send('x') {
 		assert false
 	}
@@ -208,12 +172,8 @@ fn test_nonprogressing_writer_is_rejected() {
 
 fn test_fragmented_output_checks_the_total_before_emitting_a_header() {
 	mut buffer := &Buffer{ write_size: 2 }
-	config := Config{
-		input:  Reader(buffer)
-		output: Writer(buffer)
-		limits: Limits{ content_bytes: 9, buffer_bytes: 4 }
-	}
-	mut stream := Stream.new(config)!
+	limits := Limits.new(32, 9, 4)!
+	mut stream := Stream.new(buffer, buffer, limits)
 	if _ := stream.send('12345', '67890') {
 		assert false
 	}

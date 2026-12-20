@@ -6,8 +6,12 @@ import modules.host { Toolchain }
 import json2
 import modules.rpc { Codec, Id, Payload, Response }
 import modules.text { Position }
-import modules.vfs { Store }
+import modules.vfs { Path, Store }
 import modules.project {
+	ImportContext,
+	ImportKey,
+	ImportLookup,
+	SourceInputs,
 	RenamePlan,
 	PathRenames,
 	WorkspaceInputs,
@@ -45,12 +49,17 @@ pub:
 @[heap]
 pub struct Workspace {
 pub:
-	store &Store
+	store   &Store
+	workers int = 1
 pub mut:
 	groups [][]project.Module[vfs.FileId]
 }
 
-pub fn (w &Workspace) resolve_path(path string) !string {
+pub fn (w &Workspace) entry_path(input Path) !Path {
+	return input
+}
+
+pub fn (w &Workspace) resolve_path(path Path) !Path {
 	return path
 }
 
@@ -66,6 +75,11 @@ pub fn (w &Workspace) run_file(uri string) !project.RunFile {
 pub fn (w &Workspace) rename_files(moves PathRenames,
 	input WorkspaceInputs) !RenamePlan {
 	return RenamePlan{}
+}
+
+pub fn (w &Workspace) rename_contexts(query project.RenameQuery,
+	input WorkspaceInputs) !project.RenameContexts {
+	return w.discover(input)!.rename_contexts(query)
 }
 
 pub fn (w &Workspace) discover(entries WorkspaceInputs) !project.Workspace {
@@ -97,10 +111,14 @@ fn (w &Workspace) capture(group ModuleInputs,
 	return modules
 }
 
-pub fn (w &Workspace) imports(uri string,
-	inputs project.ImportInputs) !project.ImportLookup {
-	caller := w.store.id(uri) or { return project.ImportModules{} }
+pub fn (w &Workspace) import_context(uri string) !ImportContext {
+	return ImportContext{ key: ImportKey(uri) }
+}
+
+pub fn (w &Workspace) imports(context ImportContext,
+	inputs SourceInputs) !ImportLookup {
 	mut paths := project.ImportModules{}
+	caller := w.store.id(context.key) or { return paths }
 	mut modules := []project.Module[vfs.FileId]{}
 	for group in w.groups {
 		if group.any(caller in it.files) { modules << group }

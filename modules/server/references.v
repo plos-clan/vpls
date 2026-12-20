@@ -2,13 +2,7 @@ module server
 
 import modules.analysis { Declaration, DefinitionSite, Project }
 import modules.hir { Occurrences, DefinitionLink }
-import modules.lexer { Identifier }
-import modules.project {
-	Reachability,
-	WorkspaceScope,
-	Discovery,
-	LocalPath,
-}
+import modules.project { BuildConfig, Builds, Reachability }
 import modules.resolve { MemberSite }
 import modules.sequence { sort_unique }
 import modules.vfs { FileId }
@@ -95,8 +89,6 @@ enum SearchScope {
 	hierarchy
 }
 
-type Search = Identifier | SearchScope
-
 struct WorkspaceBuilds {
 	WorkspaceRead
 	base   &Project
@@ -123,62 +115,26 @@ fn (b WorkspaceBuilds) collect[T](mut visitor T) ! {
 	b.documents.files.poll(0)!
 }
 
-enum TestUse {
-	reference
-	conflict
-}
-
-struct TestInput {
-	use     TestUse
-	modules project.ModuleInputs
+struct TestQuery {
+	owner  FileId
+	name   string
+	config ?BuildConfig
 }
 
 struct TestMatches {
-	owner       FileId
-	name        string
-	replacement ?string
+	TestQuery
 mut:
 	version WorkspaceVersion
-	inputs  map[FileId]TestInput
+	inputs  map[FileId]project.ModuleInputs
 }
 
-fn (m &TestMatches) classify(content string) ?TestUse {
-	if Identifier.find(content, m.name, 0) != none { return .reference }
-	Identifier.find(content, m.replacement?, 0)?
-	return .conflict
-}
-
-struct TestScan {
-	WorkspaceRead
-mut:
-	buffer project.ReadBuffer
-}
-
-fn (mut scan TestScan) include(uri string, mut m TestMatches) ! {
-	mut d := scan.documents
-	d.files.poll(0)!
-	known := d.store.find(uri, .loaded)
-	provider := d.workspace_source
-	mut content := ''
-	mut use := TestUse.reference
-	if known != none {
-		content = d.project_view(known)!.text.content
-		use = m.classify(content) or { return }
-	} else if provider is Discovery && provider.fs is project.Disk {
-		path := LocalPath.from_uri(uri)!
-		bytes := scan.buffer.read(path)!
-		if bytes.len == 0 { return }
-		view := unsafe { reuse_data_as_string(bytes) }
-		use = m.classify(view) or { return }
-		content = bytes.bytestr()
-	} else {
-		content = provider.read(uri)!
-		use = m.classify(content) or { return }
-	}
-	id := known or { d.store.set_disk(uri, content)! }
-	membership := scan.membership(uri)!
+fn (mut m TestMatches) include(uri string, read &WorkspaceRead) ! {
+	if !read.contains_name(uri, m.name)! { return }
+	mut d := read.documents
+	id := d.file(uri)!
+	membership := read.membership(uri, m.config)!
 	owner := membership.owners[m.owner] or { return }
-	m.inputs[id] = TestInput{use, membership.groups[owner.context]}
+	m.inputs[id] = membership.groups[owner.context]
 }
 
 struct MemberTargets {
@@ -209,51 +165,48 @@ fn (t WorkspaceDeclaration) declarations() ![]Declaration {
 	return targets.items
 }
 
-fn (t WorkspaceDeclaration) builds(search Search) !WorkspaceBuilds {
+fn (t WorkspaceDeclaration) builds(search SearchScope) !WorkspaceBuilds {
 	mut documents := t.at.documents
 	base := t.at.project
-	full := search is SearchScope && search == .hierarchy
+	full := search == .hierarchy
 	local := !full && t.local_search(base)
-	scope := if local { WorkspaceScope.dependencies } else { .consumers }
 	mut read := WorkspaceRead{ documents: documents }
-	if !local || search is Identifier {
-		read = WorkspaceRead.open(mut documents, scope)!
+	mut sets := Builds{}
+	if local {
+		read = WorkspaceRead.local(mut documents)
+	} else {
+		read = WorkspaceRead.open(mut documents, .consumers)!
+		reach := if full { none } else { Reachability.consumers }
+		sets = read.graph.builds(t.source.view.uri, reach)!
 	}
-	reach := if full { none } else { Reachability.consumers }
-	sets := read.graph.builds(t.source.view.uri, reach)!
 	inputs := read.load(sets)!
-	next := if search is Identifier { ?string(search.name) } else { none }
-	mut projects := t.tests(next)!
+	mut projects := t.tests(read)!
 	view := documents.project_view(t.at.file)!
-	if view.uri !in read.graph.files { projects << base }
+	if sets.len == 0 || read.graph.membership(view.uri).slots.len == 0 {
+		projects << base
+	}
 	return WorkspaceBuilds{read, base, t.symbol, inputs, projects}
 }
 
-fn (t WorkspaceDeclaration) tests(replacement ?string) ![]&Project {
-	mut d := t.at.documents
+fn (t WorkspaceDeclaration) tests(r WorkspaceRead) ![]&Project {
+	mut d := r.documents
 	uri := t.source.view.uri
-	if d.folders.len > 0 && !d.folders.includes(uri) { return [] }
-	name := t.name()
-	owner := t.symbol.owner.file
-	version := WorkspaceVersion.of(d)
-	same := d.tests.owner == owner && d.tests.name == name
-	covered := replacement == none || replacement == d.tests.replacement
-	if version != d.tests.version || !same || !covered {
-		mut matches := TestMatches{owner, name, replacement, version, {}}
-		read := WorkspaceRead{ documents: d }
-		modules := d.projects.modules()
+	if d.folders.paths.len > 0 && !r.graph.owns(uri) { return [] }
+	modules := d.projects.modules()
+	query := TestQuery{t.symbol.owner.file, t.name(), modules.config}
+	current := d.tests.version == WorkspaceVersion.of(d)
+	if !current || query != d.tests.TestQuery {
+		mut matches := TestMatches{ TestQuery: query }
 		tests := modules.tests(uri, d.store.open_uris())!
-		mut scan := TestScan{ WorkspaceRead: read }
-		for test in tests { scan.include(test, mut matches)! }
+		for test in tests { matches.include(test, &r)! }
 		matches.version = WorkspaceVersion.of(d)
 		d.tests = matches
 	}
 	mut projects := []&Project{cap: d.tests.inputs.len}
 	for id, inputs in d.tests.inputs {
 		if id == t.at.file { continue }
-		if inputs.use == .conflict && replacement == none { continue }
 		d.synchronized(id)!
-		projects << d.files.snapshot(inputs.modules, t.at.project)!
+		projects << d.files.snapshot(inputs, t.at.project)!
 	}
 	return projects
 }

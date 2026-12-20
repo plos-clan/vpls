@@ -68,12 +68,13 @@ fn test_line_index_sparse_edits_match_an_independent_row_model() {
 	replacements := ['中', 'z']!
 	for step in 0 .. 64 {
 		row := step * 97 % rows.len
-		text := replacements[step % replacements.len]
+		replacement := replacements[step % replacements.len]
 		span := Range{Position{row, 0}, Position{row, 1}}
 		mut snapshot_buffer := EditBuffer(snapshot)
-		snapshot_buffer = snapshot_buffer.apply([Edit{span, text}], .utf16)!
+		edit := Edit{span, replacement}
+		snapshot_buffer = snapshot_buffer.apply([edit], .utf16)!
 		snapshot = snapshot_buffer.snapshot()
-		rows[row] = text + 'alue'
+		rows[row] = replacement + 'alue'
 		expected := rows.join('\n')
 		assert snapshot.content == expected
 		assert TextModel.lines(snapshot)! == Snapshot.new(expected)!.suffix

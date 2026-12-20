@@ -1,6 +1,7 @@
 module server
 
 import modules.text { Replacement }
+import modules.project { RenameQuery, WorkspaceInputs }
 import modules.analysis { RenameTarget, ImportQuery, ImportCandidate }
 import modules.lexer { Identifier }
 import modules.hir { Span }
@@ -97,7 +98,12 @@ fn WorkspaceRename.relocate(mut s Session, request Call) !Payload {
 	for id, _ in d.lost {
 		if d.store.uri(id)!.starts_with('file:') { return lost_document }
 	}
-	input := d.workspace_inputs(d.store.open_uris())
+	input := WorkspaceInputs{
+		directories: d.folders.paths
+		index:       d.directories
+		files:       d.store.open_uris()
+		sources:     d.files.inputs(none)
+	}
 	plan := d.workspace_source.rename_files(moves, input) or {
 		return Fault{.request_failed, err.msg()}
 	}
@@ -122,23 +128,41 @@ fn WorkspaceRename.relocate(mut s Session, request Call) !Payload {
 
 fn WorkspaceRename.plan(decl WorkspaceDeclaration,
 	name Identifier) !WorkspaceRename {
-	mut documents := decl.at.documents
-	mut plan := WorkspaceRename{ name: name }
-	builds := decl.builds(name)!
-	for i in 0 .. builds.len() {
-		project := builds.project(i)!
-		edits := project.rename(decl.symbol, name)!
-		plan.record(edits)!
+	mut d := decl.at.documents
+	owner := decl.source.view.uri
+	anchor := d.store.uri(decl.at.file)!
+	local := decl.local_search(decl.at.project)
+	mut files := if local { []string{} } else { d.store.open_uris() }
+	for uri in [owner, anchor] {
+		if uri !in files { files << uri }
 	}
-	documents.files.poll(0)!
+	input := WorkspaceInputs{
+		scope:       if local { .dependencies } else { .consumers }
+		directories: if local { [] } else { d.folders.paths }
+		index:       d.directories
+		files:       files
+		sources:     d.files.inputs(none)
+		config:      d.projects.modules().config
+	}
+	query := RenameQuery{owner, decl.name(), name.name}
+	contexts := d.workspace_source.rename_contexts(query, input)!
+	read := WorkspaceRead{ documents: d, files: contexts.files }
+	mut plan := WorkspaceRename{ name: name }
+	builds := read.load(contexts.builds)!
+	for id in [decl.at.file, decl.source.view.id] {
+		d.validate(FileAnchor{id, decl.at.project.revision})!
+	}
+	for modules in builds {
+		snapshot := d.projects.workspace(modules, decl.at.project)!
+		plan.record(snapshot.rename(decl.symbol, name)!)!
+	}
+	d.files.poll(0)!
 	if decl.range !in plan.files[decl.at.file].ranges {
 		return Fault{.request_failed, 'unverified rename site'}
 	}
 	for id, edit in plan.files {
-		uri := documents.store.uri(id)!
-		mut expected := builds.graph.membership(uri).slots.len
-		expected += builds.local.count(it.source(id) != none)
-		if edit.contexts != expected {
+		uri := d.store.uri(id)!
+		if edit.contexts != contexts.coverage[uri] {
 			return Fault{.request_failed, 'conflicting workspace contexts'}
 		}
 	}

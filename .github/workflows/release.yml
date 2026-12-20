@@ -10,33 +10,45 @@ jobs:
     strategy:
       matrix:
         include:
-        - { os: ubuntu-latest, id: linux-x86_64, v: linux }
-        - { os: ubuntu-26.04-arm, id: linux-arm64, v: linux_arm64 }
-        - { os: macos-latest, id: macos-arm64, v: macos_arm64 }
+        - { os: ubuntu-latest, id: linux-x86_64 }
+        - { os: ubuntu-26.04-arm, id: linux-arm64 }
+        - { os: macos-latest, id: macos-arm64 }
+        - { os: windows-latest, id: windows-x86_64 }
+        - { os: windows-11-arm, id: windows-arm64 }
     steps:
     - uses: actions/checkout@v7
-    - name: Install V
-      env:
-        GH_TOKEN: ${{ github.token }}
-        V_ZIP: v_${{ matrix.v }}.zip
-      run: |
-        gh release download 0.5.3 -R vlang/v -p "$V_ZIP"
-        if [ "$RUNNER_OS" = macOS ]; then
-          ditto -x -k "$V_ZIP" "$RUNNER_TEMP"
-        else
-          unzip -q "$V_ZIP" -d "$RUNNER_TEMP"
-        fi
-        echo "$RUNNER_TEMP/v" >> "$GITHUB_PATH"
-    - run: make VFLAGS='-cc clang -prod'
-    - run: v -cc clang test tests/stdio_test.v
-    - run: tar -czf "vpls-$TARGET.tar.gz" LICENSE -C build vpls
-      env:
-        TARGET: "${{ matrix.id }}"
-    - uses: actions/upload-artifact@v7
+    - uses: actions/checkout@v7
       with:
-        path: vpls-*.tar.gz
-        archive: false
-        if-no-files-found: error
+        repository: vlang/v
+        ref: d64aefcd96599314b4d8c5b5ce6bb821abbf0795
+        path: build/v
+    - uses: actions/checkout@v7
+      with:
+        repository: vlang/vc
+        ref: 9fa34238aa72221d443658b28455007480be0389
+        path: build/v/vc
+    - uses: MinoruSekine/setup-scoop@v5
+      if: runner.os == 'Windows'
+    - if: runner.os == 'Windows'
+      run: |
+        $llvm = 'mingw-mstorsjo-llvm-ucrt'
+        scoop install $llvm
+        "$(scoop prefix $llvm)\bin" >> $env:GITHUB_PATH
+    - shell: bash
+      run: make -C build/v local=1 CC=clang
+      env:
+        LDFLAGS: ${{ runner.os == 'Windows' && '-Wl,--stack=33554432' || '' }}
+    - shell: bash
+      run: |
+        export PATH="$PWD/build/v:$PATH"
+        make VFLAGS='-cc clang -prod'
+        v -cc clang -d use_bundled_libgc test tests/stdio_test.v
+    - shell: pwsh
+      run: |
+        $ext, $bin = $IsWindows ? ('zip', 'vpls.exe') : ('tar.gz', 'vpls')
+        tar -caf "vpls-${{ matrix.id }}.$ext" LICENSE -C build $bin
+    - uses: actions/upload-artifact@v7
+      with: { path: vpls-*, archive: false, if-no-files-found: error }
 
   release:
     needs: build
@@ -56,13 +68,11 @@ jobs:
     - run: bun install --frozen-lockfile && bun run package
       working-directory: vscode
     - uses: actions/download-artifact@v8
-      with: { merge-multiple: true }
+      with: { merge-multiple: true, skip-decompress: true }
     - uses: softprops/action-gh-release@v3
       with:
         tag_name: ${{ steps.version.outputs.tag }}
         target_commitish: ${{ github.sha }}
         draft: true
         fail_on_unmatched_files: true
-        files: |
-          vpls-*.tar.gz
-          vscode/dist/v.vsix
+        files: vpls-*.tar.gz, vpls-*.zip, vscode/dist/v.vsix

@@ -2,16 +2,12 @@ module server
 
 import modules.formatting { IndentCursor }
 import modules.lsp { DocumentVersion, FileAnchor, FileEvent }
-import modules.project {
-	LocalPath,
-	WorkspaceRoots,
-	EntryPaths,
-	WorkspaceInputs,
-}
+import modules.project { WorkspaceRoots, EntryPaths }
 import modules.analysis { Files, Projects, Project }
 import modules.rpc { Fault, Payload }
 import modules.text { Encoding }
 import modules.vfs {
+	Path,
 	FileId,
 	UriAlias,
 	View,
@@ -47,24 +43,49 @@ const lost_document = Fault{
 	message: 'document needs full synchronization'
 }
 
+enum InputKind {
+	unrelated
+	source
+	structure
+}
+
+fn InputKind.of(path Path) InputKind {
+	if path.ends_with('.v') { return .source }
+	if path.name() in project.workspace_metadata { return .structure }
+	return .unrelated
+}
+
+struct FolderChange {
+	before project.Roots
+	after  project.Roots
+}
+
+fn (change &FolderChange) includes(uri string) bool {
+	if !uri.starts_with('file:') { return true }
+	path := Path.from_uri(uri) or { return false }
+	dir := path.dir()
+	return change.before.includes(dir) && change.after.includes(dir)
+}
+
 struct Documents {
 	workspace_source WorkspaceSource
 mut:
-	store     &vfs.Store
-	encoding  Encoding = .utf16
-	lost      map[FileId]i32
-	files     &Files
-	projects  &Projects
-	tokens    TokenCache
-	structure StructureReports
-	indent    IndentCursor
-	symbols   SymbolCatalog
-	imports   ImportCatalog
-	tests     TestMatches
-	folders   WorkspaceRoots
-	publisher ?&DiagnosticPublisher
-	graph     ?&WorkspaceCache
-	consumers ?&WorkspaceCache
+	store       &vfs.Store
+	encoding    Encoding = .utf16
+	lost        map[FileId]i32
+	files       &Files
+	projects    &Projects
+	tokens      TokenCache
+	structure   StructureReports
+	indent      IndentCursor
+	symbols     SymbolCatalog
+	imports     ImportCatalog
+	tests       TestMatches
+	folders     WorkspaceRoots
+	directories ?&project.DirectoryCache
+	publisher   ?&DiagnosticPublisher
+	graph       ?&WorkspaceCache
+	consumers   ?&WorkspaceCache
 }
 
 fn Documents.new(store &vfs.Store, source WorkspaceSource) Documents {
@@ -83,7 +104,7 @@ fn (d &Documents) uri(requested string) !string {
 }
 
 fn (d &Documents) canonical(requested string) !string {
-	return LocalPath.canonical(requested, d.workspace_source) or {
+	return Path.canonical(requested, d.workspace_source) or {
 		return Fault{.invalid_params, err.msg()}
 	}
 }
@@ -133,7 +154,7 @@ fn (d &Documents) snapshot(anchor FileAnchor) !View {
 fn (mut d Documents) target(view View, backing DocumentTarget) !DocumentVersion {
 	uri := d.store.document_uri(view.id)!
 	source := d.workspace_source
-	canonical := LocalPath.canonical(uri, source) or { return stale_target }
+	canonical := Path.canonical(uri, source) or { return stale_target }
 	if canonical != view.uri { return stale_target }
 	document := DocumentVersion{uri, view.version}
 	if backing == .editor && view.version != none { return document }
@@ -170,7 +191,7 @@ fn (mut d Documents) open(payload Payload) ! {
 fn (d &Documents) open_target(requested string, resolved ?string) !FileId {
 	uri := resolved or { d.canonical(requested)! }
 	mut target := d.store.find(requested, .open)
-	if target == none && requested != uri {
+	if target == none && uri != requested {
 		target = d.store.find(uri, .open)
 	}
 	id := target or {
@@ -180,13 +201,22 @@ fn (d &Documents) open_target(requested string, resolved ?string) !FileId {
 	return id
 }
 
+fn (d &Documents) disk_input(uri string) !(Path, InputKind) {
+	path := Path.from_uri(uri)!
+	target := d.workspace_source.resolve_path(path)!
+	kind := InputKind.of(target)
+	if path == target || kind == .structure { return target, kind }
+	alias := InputKind.of(path)
+	if alias == .structure || kind == .unrelated { return target, alias }
+	return target, kind
+}
+
 fn (mut d Documents) save(payload Payload) ! {
 	params := payload.decode[lsp.DidSaveParams]()!
 	requested := params.text_document.uri
-	if !LocalPath.has_scheme(requested) { return }
-	path := LocalPath.from_uri(requested)!
-	target := LocalPath(d.workspace_source.resolve_path(path)!)
-	uri := LocalPath.uri(target)!
+	if !Path.has_scheme(requested) { return }
+	target, kind := d.disk_input(requested)!
+	uri := target.uri()!
 	id := d.open_target(requested, uri)!
 	content := if text := params.text {
 		text.decode_string()!
@@ -197,7 +227,7 @@ fn (mut d Documents) save(payload Payload) ! {
 	before := d.store.changes(0).revision
 	d.store.set_disk(uri, content)!
 	if d.store.changes(0).revision == before { return }
-	if path.affects_discovery(first) || target.affects_discovery(first) {
+	if kind == .structure || (first && kind == .source) {
 		d.invalidate_structure()
 	}
 }
@@ -253,19 +283,21 @@ fn (mut d Documents) change(payload Payload) ! {
 fn (mut d Documents) apply_change(payload Payload) ! {
 	params := payload.decode[lsp.DidChangeParams]()!
 	document := params.text_document
-	id := d.store.id(document.uri) or { return error('unknown document') }
+	uri := d.uri(document.uri)!
+	id := d.store.id(uri) or { return error('unknown document') }
 	version := document.version()!
 	observed := d.lost[id] or { d.store.version(id)! }
 	if version <= observed { return error('document version must increase') }
 	edits := params.edits()!
 	full := edits.len > 0 && edits[0].range == none
 	if !full { d.synchronized(id)! }
-	d.store.change(document.uri, version, edits, d.encoding)!
+	d.store.change(uri, version, edits, d.encoding)!
 	d.lost.delete(id)
 }
 
 fn (mut d Documents) reject_change(document lsp.VersionedDocument) {
-	id := d.store.id(document.uri) or { return }
+	uri := d.uri(document.uri) or { return }
+	id := d.store.id(uri) or { return }
 	committed := d.store.version(id) or { return }
 	observed := d.lost[id] or { committed }
 	mut last := observed
@@ -295,18 +327,11 @@ fn (mut d Documents) change_folders(payload Payload) ! {
 	params := payload.decode[lsp.DidChangeWorkspaceFoldersParams]()!
 	added := params.event.added.map(it.uri)
 	removed := params.event.removed.map(it.uri)
-	change := d.folders.update(added, removed)!
-	if change.after == d.folders { return }
-	d.folders = change.after
-	d.invalidate_paths(change)
-}
-
-fn (d &Documents) workspace_inputs(files []string) WorkspaceInputs {
-	return WorkspaceInputs{
-		directories: d.folders.map(string(it.path))
-		files:       files
-		sources:     d.files.inputs()
-	}
+	delta := project.Folders{added, removed}
+	next := d.folders.update(d.workspace_source, delta)!
+	change := FolderChange{d.folders.paths, next.paths}
+	d.folders = next
+	if change.before != change.after { d.invalidate_paths(change) }
 }
 
 fn (mut d Documents) invalidate_paths(scope UriFilter) {
@@ -320,6 +345,9 @@ fn (mut d Documents) invalidate_paths(scope UriFilter) {
 
 fn (mut d Documents) invalidate_structure() {
 	d.imports.scopes.clear()
+	if d.directories != none {
+		d.directories = &project.DirectoryCache{ watched: d.folders.paths }
+	}
 	d.consumers = none
 	d.projects.structure++
 }
@@ -335,12 +363,10 @@ fn (mut d Documents) refresh_workspace(events []FileEvent) ! {
 	mut topology := false
 	for i := events.len - 1; i >= 0; i-- {
 		event := events[i]
-		path := LocalPath.from_uri(event.uri)!
-		discover := path.affects_discovery(event.kind != .changed)
-		if !discover && !path.ends_with('.v') { continue }
-		resolved := d.workspace_source.resolve_path(path)!
-		uri := LocalPath.uri(resolved)!
-		topology = topology || discover
+		path, kind := d.disk_input(event.uri)!
+		if kind == .unrelated { continue }
+		uri := path.uri()!
+		if kind == .structure || event.kind != .changed { topology = true }
 		if uri in changes { continue }
 		changes[uri] = none
 		if event.kind == .deleted { continue }

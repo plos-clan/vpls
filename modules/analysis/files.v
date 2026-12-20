@@ -206,6 +206,7 @@ pub fn (mut d Files) source(view View) !Source {
 	revision := registry.capture(file.syntax.tree)
 	d.poll(0)!
 	mut queries := &Regions{
+		variant:  project.SourceFile.parse(view.uri)
 		syntax:   file.syntax
 		parsing:  d.parsing
 		cache:    d.bodies
@@ -257,12 +258,13 @@ fn (mut d Files) imports_unchanged(previous Source, view View) !bool {
 	return *current == *observed
 }
 
-pub fn (d &Files) inputs() SourceInputs {
+pub fn (d &Files) inputs(headers ?project.ImportHeaders) SourceInputs {
 	return SourceInputs{
 		control:  d.Control
 		store:    d.store
 		overlays: d.store.overlays()
 		cache:    SourceCache(d)
+		headers:  headers
 		parsing:  d.parsing
 	}
 }

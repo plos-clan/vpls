@@ -1384,3 +1384,33 @@ fn test_close_retires_every_unowned_project_in_one_pass() {
 	assert projects.cache.cost == 0
 	assert files.len() == 0
 }
+
+fn test_source_overrides_are_stable_across_input_and_cache_order() {
+	mut store := &Store{}
+	base := 'file:///lib/api'
+	body := 'module lib\npub fn read() {}'
+	call := 'module lib\nfn use() { read() }'
+	plain := store.set_disk(base + '.v', body)!
+	native := store.set_disk(base + '.native.v', body)!
+	backend := store.set_disk(base + '.c.v', body)!
+	other := store.set_disk('file:///lib/other.c.v', body)!
+	site := store.set_disk('file:///lib/use.v', call)!
+	mut files := Files.new(store)
+	point := call.index('read')?
+	group := Module[FileId]{'lib', [plain, native, site]}
+	first := files.snapshot([group], none)!
+	initial := first.definition(site, point)?
+	assert initial.target.symbol.owner.file == native
+	reversed := Module[FileId]{'lib', [native, plain, site]}
+	warm := files.snapshot([reversed], first)!
+	cold := files.snapshot([reversed], none)!
+	assert warm.definition(site, point) == cold.definition(site, point)
+	assert warm.definition(site, point)?.target.symbol.owner.file == native
+	preferred := Module[FileId]{'lib', [backend, plain, native, site]}
+	current := files.snapshot([preferred], warm)!
+	selected := current.definition(site, point)?
+	assert selected.target.symbol.owner.file == backend
+	conflict := Module[FileId]{'lib', [plain, other, site]}
+	ambiguous := files.snapshot([conflict], current)!
+	assert ambiguous.definition(site, point) == none
+}

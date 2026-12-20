@@ -1,11 +1,8 @@
 module project
 
-import os
-import strings
+import modules.vfs { Path }
 import v.pref
 import modules.ast { ImportSummary }
-import modules.task { Control }
-import modules.task.process
 import modules.sequence { SortedStrings, sort_unique }
 
 pub interface ImportHeaders {
@@ -13,17 +10,20 @@ mut:
 	header(uri string) ?&ImportSummary
 }
 
+pub type ImportKey = string
+
+pub struct ImportContext {
+	dir    Path
+	config ?BuildConfig
+pub:
+	key ImportKey @[required]
+}
+
 pub interface ImportLookup {
 mut:
 	spellings() !SortedStrings
 	exports(names SortedStrings) !ExportPaths
 	resolve(path string) !ImportModule
-}
-
-pub struct ImportInputs {
-	SourceInputs
-pub:
-	headers ImportHeaders
 }
 
 pub struct ImportModule {
@@ -69,77 +69,86 @@ mut:
 	safe map[string]bool
 }
 
-fn (mut search DirectoryImports) binding(path string) !ModuleLayout {
-	caller := search.layout.base
-	dest := search.loader.resolve(caller, path)!
+fn (mut s DirectoryImports) binding(path string) !ModuleLayout {
+	caller := s.layout.base
+	dest := s.loader.resolve(caller, path)!
 	if dest.base == '' || dest.base == caller { return ModuleLayout{} }
-	if !LocalPath(dest.base).importable_from(caller) { return ModuleLayout{} }
+	if !dest.importable_from(caller) { return ModuleLayout{} }
 	return dest
 }
 
-fn (mut search DirectoryImports) resolve(path string) !ImportModule {
-	dest := search.binding(path)!
-	mut source := search.loader.capture.modules[dest.base] or {
+fn (mut s DirectoryImports) resolve(path string) !ImportModule {
+	dest := s.binding(path)!
+	mut source := s.loader.capture.modules[dest.base] or {
 		return ImportModule{}
 	}
-	header := source.header(mut search.loader.capture)!
-	if header.module_name != path.all_after_last('.') { return ImportModule{} }
-	return ImportModule{search.reaches_caller(dest)!, source.files}
+	header := source.header(mut s.loader.capture.tree)!
+	name := path.all_after_last('.')
+	if header.module_name != name { return ImportModule{} }
+	return ImportModule{s.reaches_caller(dest)!, source.files}
 }
 
-fn (mut search DirectoryImports) reaches_caller(dest ModuleLayout) !bool {
-	if dest.base in search.safe { return false }
-	mut loader := search.loader
+fn (mut s DirectoryImports) reaches_caller(dest ModuleLayout) !bool {
+	if dest.base in s.safe { return false }
+	mut loader := s.loader
 	mut pending := [dest]
 	mut visited := {
 		dest.base: true
 	}
 	for i := 0; i < pending.len; i++ {
-		loader.capture.inputs.control.poll(0)!
+		loader.capture.tree.inputs.control.poll(0)!
 		root := pending[i].base
 		mut source := loader.capture.inventory(pending[i])!
-		imports := source.header(mut loader.capture)!.paths
+		imports := source.header(mut loader.capture.tree)!.paths
 		for edge in imports {
 			target := loader.resolve(root, edge.path)!
 			base := target.base
-			if base == search.layout.base { return true }
-			if base == '' || base in visited || base in search.safe { continue }
+			if base == s.layout.base { return true }
+			if base == '' || base in visited { continue }
+			if base in s.safe { continue }
 			visited[base] = true
 			pending << target
 		}
 	}
-	for base, _ in visited { search.safe[base] = true }
+	for base, _ in visited { s.safe[base] = true }
 	return false
 }
 
-fn (search DirectoryImports) spellings() !SortedStrings {
-	caller := search.layout.base
-	mut capture := search.loader.capture
-	mut roots := search.loader.paths.clone()
-	mut ancestors := []string{}
-	mut dir := LocalPath(caller)
+fn (s DirectoryImports) spellings() !SortedStrings {
+	mut tree := s.loader.capture.tree
+	mut roots := s.loader.paths.clone()
+	mut dir := Path(s.layout.base)
+	roots << dir
+	mut visible := roots.len
 	for {
-		listing := capture.known(dir) or { break }
-		ancestors << dir
-		if dir in roots || listing.entries.includes('v.mod') {
-			roots << ancestors
-			ancestors.clear()
-		}
+		listing := tree.known(dir) or { break }
+		root := dir in s.loader.paths || listing.entries.includes('v.mod')
+		if root { visible = roots.len }
 		if listing.entries.includes('.v.mod.stop') { break }
-		dir = dir.parent() or { break }
+		dir = dir.dir()
+		if dir == '' { break }
+		roots << dir
 	}
-	if caller !in roots { roots << caller }
+	roots.trim(visible)
 	sort_unique(mut roots)
 	mut paths := []string{}
-	for root in roots {
-		capture.import_paths(SourceRoot(root), mut paths)!
-	}
+	for root in roots { s.import_paths(root, mut paths)! }
 	sort_unique(mut paths)
 	return SortedStrings(paths)
 }
 
-fn (mut search DirectoryImports) exports(names SortedStrings) !ExportPaths {
-	mut capture := search.loader.capture
+fn (s DirectoryImports) import_paths(root Path,
+	mut paths []string) ! {
+	mut tree := s.loader.capture.tree
+	for relative in tree.directories_in(root, .imports)! {
+		parts := relative.split('/')
+		if !parts.all(it.is_identifier()) { continue }
+		paths << parts.join('.')
+	}
+}
+
+fn (mut s DirectoryImports) exports(names SortedStrings) !ExportPaths {
+	mut capture := s.loader.capture
 	mut paths := names.clone()
 	paths.sort_with_compare(fn (left &string, right &string) int {
 		if left.len == right.len { return left.compare(*right) }
@@ -148,51 +157,13 @@ fn (mut search DirectoryImports) exports(names SortedStrings) !ExportPaths {
 	mut seen := map[string]bool{}
 	mut files := map[string][]string{}
 	for path in paths {
-		capture.inputs.control.poll(0)!
-		dest := search.binding(path) or { continue }
+		capture.tree.inputs.control.poll(0)!
+		dest := s.binding(path) or { continue }
 		sources := capture.modules[dest.base] or { continue }
-		key := os.join_path_single(dest.base, path.all_after_last('.'))
+		key := Path(dest.base).join(path.all_after_last('.'))
 		if key in seen { continue }
 		seen[key] = true
 		for uri in sources.files { files[uri] << path }
 	}
 	return ExportPaths{files}
-}
-
-struct GitDirectories {
-mut:
-	dirs    map[string]bool
-	pending strings.Builder
-}
-
-fn GitDirectories.read(root string, control Control) ?[]string {
-	git := os.find_abs_path_of_executable('git') or { return none }
-	mut args := ['-C', root, '-c', 'core.fsmonitor=false']
-	args << ['ls-files', '-co', '--exclude-standard', '-z']
-	args << ['--', '*.v', 'v.mod']
-	command := process.Command{ program: git, args: args }
-	mut found := GitDirectories{}
-	command.run(control, found.collect) or { return none }
-	if found.pending.len > 0 || found.dirs.len == 0 { return none }
-	return found.dirs.keys()
-}
-
-fn (mut found GitDirectories) collect(chunk string) {
-	mut rest := chunk
-	for rest.len > 0 {
-		end := rest.index_u8(0)
-		if end < 0 {
-			found.pending.write_string(rest)
-			return
-		}
-		mut file := rest.substr_unsafe(0, end)
-		if found.pending.len > 0 {
-			found.pending.write_string(file)
-			file = found.pending.str()
-		}
-		slash := file.last_index_u8(`/`)
-		dir := if slash < 0 { '.' } else { file.substr_unsafe(0, slash) }
-		found.dirs[dir] = true
-		rest = rest.substr_unsafe(end + 1, rest.len)
-	}
 }

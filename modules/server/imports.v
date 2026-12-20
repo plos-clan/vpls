@@ -1,6 +1,5 @@
 module server
 
-import os
 import modules.ast { ImportSegment, ImportSummary }
 import modules.lexer { Identifier }
 import modules.analysis {
@@ -20,7 +19,15 @@ import modules.lsp {
 	TextEdit,
 }
 import modules.parser { ParseBuffer }
-import modules.project { ImportModule, ImportLookup, ExportPaths }
+import modules.vfs { FileId }
+import modules.project {
+	FileBatch,
+	ExportPaths,
+	ImportKey,
+	ImportContext,
+	ImportLookup,
+	ImportModule,
+}
 import modules.rpc { Fault, Payload }
 import modules.sequence { SortedStrings }
 
@@ -41,7 +48,7 @@ fn (mut scope ImportScope) header(uri string) ?&ImportSummary {
 struct ImportCatalog {
 mut:
 	exports  Exports
-	scopes   map[string]&ImportScope
+	scopes   map[ImportKey]&ImportScope
 	dirty    map[string]bool
 	revision u64
 }
@@ -52,6 +59,17 @@ fn (mut index ImportCatalog) invalidate(uri string) {
 		scope.modules.clear()
 		scope.inputs.clear()
 	}
+}
+
+fn (mut index ImportCatalog) include(file ExportFile) {
+	index.dirty.delete(file.uri)
+	previous := index.exports.header(file.uri)
+	index.exports.include(file)
+	header := previous or {
+		index.invalidate(file.uri)
+		return
+	}
+	if *header != *file.imports { index.invalidate(file.uri) }
 }
 
 fn (index &ImportCatalog) includes(uri string) bool {
@@ -66,6 +84,7 @@ struct ImportRequest {
 	uri       string
 	documents &Documents
 	scope     &ImportScope
+	context   ImportContext
 mut:
 	lookup ?ImportLookup
 }
@@ -78,28 +97,25 @@ fn ImportRequest.open(mut documents Documents, uri string) !ImportRequest {
 		mut scan := ExportScan{ documents: d }
 		scan.refresh()!
 	}
-	dir := if uri.starts_with('file:') { os.dir(uri) } else { uri }
-	if scope := index.scopes[dir] {
-		return ImportRequest{uri, d, scope, none}
+	context := d.workspace_source.import_context(uri)!
+	if scope := index.scopes[context.key] {
+		return ImportRequest{uri, d, scope, context, none}
 	}
 	mut scope := &ImportScope{ exports: &index.exports }
-	mut request := ImportRequest{uri, d, scope, none}
+	mut request := ImportRequest{uri, d, scope, context, none}
 	mut lookup := request.resolver()!
 	scope.names = lookup.spellings()!
 	d.files.poll(0)!
 	id := d.store.id(uri) or { return request }
-	if d.store.is_open(id) { index.scopes[dir] = scope }
+	if d.store.is_open(id) { index.scopes[context.key] = scope }
 	return request
 }
 
 fn (mut r ImportRequest) resolver() !ImportLookup {
 	if lookup := r.lookup { return lookup }
 	d := r.documents
-	inputs := project.ImportInputs{
-		SourceInputs: d.files.inputs()
-		headers:      r.scope
-	}
-	lookup := d.workspace_source.imports(r.uri, inputs)!
+	inputs := d.files.inputs(r.scope)
+	lookup := d.workspace_source.imports(r.context, inputs)!
 	r.lookup = lookup
 	return lookup
 }
@@ -149,48 +165,68 @@ fn ImportRequest.paths(point DocumentPosition, query ImportSegment,
 struct ExportScan {
 	documents &Documents
 mut:
-	buffer ParseBuffer
-}
-
-fn (mut scan ExportScan) read(uri string) !ExportFile {
-	mut d := scan.documents
-	if id := d.store.find(uri, .loaded) {
-		view := d.project_view(id)!
-		if !view.text.content.contains('pub') {
-			header := d.files.imports(view)!
-			return ExportFile{ uri: uri, imports: header }
-		}
-		file := d.files.parse(view, .declarations)!
-		return ExportFile.read(uri, file.syntax.tree.root())
-	}
-	content := d.workspace_source.read(uri)!
-	control := d.files.Control
-	if !content.contains('pub') {
-		header := scan.buffer.imports(content, control)!
-		imports := ImportSummary.read(header.tree.root())
-		return ExportFile{ uri: uri, imports: imports }
-	}
-	file := scan.buffer.source(content, .declarations, control)!
-	return ExportFile.read(uri, file.tree.root())
+	pending []string
 }
 
 fn (mut scan ExportScan) update(uri string) ! {
 	mut d := scan.documents
 	d.files.poll(0)!
-	mut index := &d.imports
-	file := scan.read(uri) or {
+	id := d.store.find(uri, .loaded) or {
+		scan.pending << uri
+		return
+	}
+	file := scan.loaded(id) or {
 		d.files.poll(0)!
-		index.exports.remove(uri)
-		index.invalidate(uri)
 		return
 	}
-	previous := index.exports.header(uri)
-	index.exports.include(file)
-	header := previous or {
-		index.invalidate(uri)
-		return
+	d.imports.include(file)
+}
+
+fn (scan &ExportScan) loaded(id FileId) !ExportFile {
+	mut d := scan.documents
+	view := d.project_view(id)!
+	uri := view.uri
+	if !view.text.content.contains('pub') {
+		header := d.files.imports(view)!
+		return ExportFile{ uri: uri, imports: header }
 	}
-	if *header != *file.imports { index.invalidate(uri) }
+	file := d.files.parse(view, .declarations)!
+	return ExportFile.read(uri, file.syntax.tree.root())
+}
+
+fn (scan &ExportScan) read_batch(batch FileBatch) ![]ExportFile {
+	control := scan.documents.files.Control
+	mut buffer := ParseBuffer{}
+	mut files := []ExportFile{cap: batch.uris.len}
+	for uri in batch.uris {
+		control.poll(0)!
+		file := scan.on_disk(uri, mut buffer) or { continue }
+		files << file
+	}
+	return files
+}
+
+fn (scan &ExportScan) on_disk(uri string,
+	mut buffer ParseBuffer) !ExportFile {
+	d := scan.documents
+	content := d.workspace_source.read(uri)!
+	control := d.files.Control
+	parsed := if content.contains('pub') {
+		buffer.source(content, .declarations, control)!
+	} else {
+		buffer.imports(content, control)!
+	}
+	return ExportFile.read(uri, parsed.tree.root())
+}
+
+fn (scan &ExportScan) collect() ! {
+	mut d := scan.documents
+	batch := FileBatch{scan.pending, d.workspace_source.workers}
+	batches := batch.collect[ExportFile, &ExportScan](scan)!
+	d.files.poll(0)!
+	for files in batches {
+		for file in files { d.imports.include(file) }
+	}
 }
 
 fn (mut scan ExportScan) refresh() ! {
@@ -211,9 +247,14 @@ fn (mut scan ExportScan) refresh() ! {
 	index.revision = d.store.visible_revision()
 	for uri in index.dirty.keys() {
 		known := index.exports.header(uri) != none || index.includes(uri)
-		if known { scan.update(uri)! } else { index.invalidate(uri) }
-		index.dirty.delete(uri)
+		if known { scan.update(uri)! }
 	}
+	scan.collect()!
+	for uri, _ in index.dirty {
+		index.exports.remove(uri)
+		index.invalidate(uri)
+	}
+	index.dirty.clear()
 }
 
 struct ExportRequest {
@@ -231,12 +272,11 @@ fn ExportRequest.open(mut documents Documents, uri string) !ExportRequest {
 	exports := ExportRequest{request, paths}
 	d.imports.exports.retain(exports)
 	mut scan := ExportScan{ documents: d }
-	for path, _ in paths.files {
+	for file, _ in paths.files {
 		d.files.poll(0)!
-		if d.imports.exports.header(path) != none { continue }
-		scan.update(path)!
+		if d.imports.exports.header(file) == none { scan.update(file)! }
 	}
-	d.files.poll(0)!
+	scan.collect()!
 	scope.index = paths
 	return exports
 }

@@ -74,6 +74,20 @@ fn test_watch_batch_reads_the_final_disk_state_of_each_file() {
 	assert store.view(id)!.text.content == 'struct Overlay {}'
 }
 
+fn test_watch_uses_the_resolved_file_before_classifying_the_event() {
+	mut fs := workspace_files()
+	fs.aliases['/LIB/ITEM.V'] = '/lib/item.v'
+	config := BuildConfig.from_platform('windows', 'amd64')!
+	source := Discovery.new(&fs, config, [])!
+	mut store := &Store{}
+	id := store.set_disk('file:///lib/item.v', 'old')!
+	mut session := Session.new(store, source)
+	event := FileEvent{'file:///LIB/ITEM.V', .changed}
+	session.documents.refresh_workspace([event])!
+	assert store.disk(id)?.content == fs.contents['/lib/item.v']
+	assert store.id(event.uri) == none
+}
+
 fn test_failed_dependency_notification_preserves_inputs_and_queries() {
 	mut fs := workspace_files()
 	store := &Store{}
@@ -198,7 +212,8 @@ fn test_folder_retention_prunes_disk_symbols_and_exports_by_directory() {
 	mut d := &client.session.documents
 	parent := 'file:///pkg'
 	child := parent + '/sub'
-	d.folders = d.folders.update([parent], [])!.after
+	delta := project.Folders{ added: [parent] }
+	d.folders = d.folders.update(d.workspace_source, delta)!
 	keep := [child + '/nested/a.v', 'untitled:scratch']
 	drop := [child, child + 'set/b.v', 'file:loose.v']
 	mut uris := keep.clone()
@@ -312,9 +327,10 @@ fn test_watched_changes_invalidate_only_affected_symbol_tables() {
 fn test_save_invalidates_discovery_only_for_relevant_disk_changes() {
 	mut client := Client.initialize(protocol.save_caps)!
 	cases := {
-		'v.mod':    [1, 1, 2]
-		'item.v':   [1, 1, 1]
-		'data.txt': [0, 0, 0]
+		'v.mod':      [1, 1, 2]
+		'.gitignore': [1, 1, 2]
+		'item.v':     [1, 1, 1]
+		'data.txt':   [0, 0, 0]
 	}
 	for name, expected in cases {
 		uri := 'file:///pkg/' + name
@@ -329,4 +345,57 @@ fn test_save_invalidates_discovery_only_for_relevant_disk_changes() {
 			assert actual == u64(expected[i])
 		}
 	}
+}
+
+fn test_folder_and_document_aliases_share_the_resolved_identity() {
+	mut fs := workspace_files()
+	fs.aliases['/Alias'] = '/app'
+	config := BuildConfig.from_platform('windows', 'amd64')!
+	source := Discovery.new(&fs, config, [])!
+	root := 'file:///Alias'
+	caps := protocol.save_caps
+	mut client := Client.initialize(caps, root: root, source: source)!
+	mut d := &client.session.documents
+	assert d.folders.paths == ['/app']
+	editor := root + '/main.v'
+	file := 'file:///app/main.v'
+	other := 'file://localhost/%61pp/main.v'
+	assert client.open(editor, 1, 'module main')! is Silent
+	assert client.change(other, 2, 'fn main() {}')! is Silent
+	id := d.store.id(file)?
+	assert d.store.id(editor)? == id
+	assert d.store.document_uri(id)! == editor
+	assert d.store.view(id)!.text.content == 'fn main() {}'
+	removed := lsp.WorkspaceFolder{root, 'app'}
+	event := lsp.WorkspaceFoldersChangeEvent{[], [removed]}
+	params := lsp.DidChangeWorkspaceFoldersParams{event}
+	d.change_folders(Payload.from(params))!
+	assert d.folders.paths.len == 0
+	assert d.store.is_open(id)
+}
+
+fn test_folder_removal_uses_the_identity_recorded_when_added() {
+	mut fs := workspace_files()
+	fs.aliases['/first'] = '/app'
+	fs.aliases['/second'] = '/app'
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	source := Discovery.new(&fs, config, [])!
+	alias := 'file:///first'
+	second := 'file:///second'
+	add := project.Folders{ added: [alias, second] }
+	unknown := project.Folders{ removed: ['file:///app'] }
+	drop := project.Folders{ removed: [second, second] }
+	move := project.Folders{[alias], [alias]}
+	remove := project.Folders{ removed: [alias] }
+	both := project.WorkspaceRoots{}.update(source, add)!
+	kept := both.update(source, unknown)!
+	assert kept.paths == ['/app']
+	linked := kept.update(source, drop)!
+	assert linked.paths == both.paths
+	assert linked.update(source, drop)!.paths == linked.paths
+	fs.aliases['/first'] = '/lib'
+	moved := linked.update(source, move)!
+	assert moved.paths == ['/lib']
+	fs.aliases.delete('/first')
+	assert moved.update(source, remove)!.paths.len == 0
 }

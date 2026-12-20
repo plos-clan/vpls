@@ -3,6 +3,7 @@ module server
 import modules.formatting { Document, DocumentFormatter }
 import modules.text as positions
 import json2
+import time
 import modules.testkit.protocol
 import modules.task { Cancellation, Control }
 import modules.rpc {
@@ -157,14 +158,26 @@ fn test_pending_budget_includes_the_dispatched_batch() {
 
 @[heap]
 struct BlockingWire {
-	request  string
-	cancel   ?&Cancellation
-	failure  string
-	released chan bool = chan bool{cap: 1}
+	request    string
+	cancel     ?&Cancellation
+	failure    string
+	stop_error string
+	released   chan bool = chan bool{cap: 1}
+	reading    chan bool = chan bool{cap: 1}
 mut:
 	writes  []string
 	opened  bool
 	stopped bool
+}
+
+fn BlockingWire.wait(signal chan bool, timeout string) ! {
+	select {
+		_ := <-signal {
+		}
+		2 * time.second {
+			return error(timeout)
+		}
+	}
 }
 
 fn (mut w BlockingWire) receive() !string {
@@ -172,7 +185,8 @@ fn (mut w BlockingWire) receive() !string {
 		w.opened = true
 		return w.request
 	}
-	_ := <-w.released
+	w.reading <- true
+	BlockingWire.wait(w.released, 'receiver timed out')!
 	return error('receiver stopped')
 }
 
@@ -182,12 +196,30 @@ fn (mut w BlockingWire) send(parts ...string) ! {
 		token.cancel()
 		return
 	}
-	if w.failure != '' { return error(w.failure) }
+	if w.failure == '' { return }
+	BlockingWire.wait(w.reading, 'receiver did not start')!
+	return error(w.failure)
 }
 
-fn (mut w BlockingWire) stop() {
+fn (mut w BlockingWire) stop() ! {
 	w.stopped = true
 	w.released <- true
+	if w.stop_error != '' { return error(w.stop_error) }
+}
+
+fn test_receiver_interrupt_failure_reaches_the_server_caller() {
+	packet := '{"jsonrpc":"2.0","method":"exit"}'
+	wire := &BlockingWire{
+		request:    packet
+		stop_error: 'interrupt failed'
+	}
+	client := protocol.Client.start('utf-8')!
+	mut app := Server.new(wire, Codec{}, client.session)
+	if _ := app.run() {
+		assert false
+	} else {
+		assert err.msg() == wire.stop_error
+	}
 }
 
 fn test_dispatch_failure_stops_and_joins_the_blocked_receiver() {
@@ -195,13 +227,17 @@ fn test_dispatch_failure_stops_and_joins_the_blocked_receiver() {
 	params := '{"previousResultIds":[${existing}],"partialResultToken":7}'
 	args := Payload.fragments(params)
 	request := Request{Id(i32(1)), 'workspace/diagnostic', args}
-	wire := &BlockingWire{ request: request.encode(), failure: 'write failed' }
+	wire := &BlockingWire{
+		request:    request.encode()
+		failure:    'write failed'
+		stop_error: 'stop failed'
+	}
 	client := protocol.Client.start('utf-8')!
 	mut app := Server.new(wire, Codec{}, client.session)
 	if _ := app.run() {
 		assert false
 	} else {
-		assert err.msg() == 'write failed'
+		assert err.msg() == 'write failed (stop failed)'
 	}
 	assert wire.stopped && wire.released.len == 0
 	assert wire.writes.len == 1

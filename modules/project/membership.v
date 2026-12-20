@@ -1,8 +1,44 @@
 module project
 
-import os
 import modules.sequence { sort_unique }
-import modules.vfs { DiskChanges, FileId, Store }
+import modules.vfs { Path, PathResolver, DiskChanges, FileId, Store }
+
+pub type Roots = []vfs.Path
+
+pub fn (roots Roots) includes(path Path) bool {
+	for root in roots {
+		if root.encloses(path) { return true }
+	}
+	return false
+}
+
+pub struct WorkspaceRoots {
+	origins map[string]Path
+pub:
+	paths Roots
+}
+
+pub fn WorkspaceRoots.new(origins map[string]Path) WorkspaceRoots {
+	mut paths := origins.values()
+	sort_unique(mut paths)
+	return WorkspaceRoots{origins, paths}
+}
+
+pub fn (r WorkspaceRoots) update(fs PathResolver,
+	f Folders) !WorkspaceRoots {
+	mut origins := r.origins.clone()
+	for uri in f.removed { origins.delete(uri) }
+	for uri in f.added {
+		origins[uri] = fs.resolve_path(Path.from_uri(uri)!)!
+	}
+	return WorkspaceRoots.new(origins)
+}
+
+pub struct Folders {
+pub:
+	added   []string
+	removed []string
+}
 
 pub struct Workspace {
 pub:
@@ -34,6 +70,12 @@ pub fn (input &Workspace) graph() WorkspaceGraph {
 		files:           files
 		local:           local
 	}
+}
+
+pub fn (w &Workspace) rename_contexts(query RenameQuery) !RenameContexts {
+	mut inputs := RenameInputs{ RenameQuery: query }
+	for group in w.groups { inputs.include(group, '')! }
+	return inputs.finish(w.files)
 }
 
 type WorkspaceFiles = map[string]WorkspaceFile
@@ -83,34 +125,31 @@ fn (mut owners SourceOwners) claim(files []FileId, context int) {
 }
 
 pub struct SourceSelection {
-	config      ?BuildConfig
 	directories SourceDirectories
+	roots       Roots
+pub:
+	config ?BuildConfig
+	focus  string
 }
 
 pub fn (s &SourceSelection) admits(uri string, use WorkspaceScope) bool {
 	local := use == .dependencies
 	config := s.config or { return !local }
-	path := LocalPath.from_uri(uri) or { return !local }
-	if local && os.dir(path) !in s.directories { return false }
-	return config.accepts(os.file_name(path))
+	path := Path.from_uri(uri) or { return !local }
+	if local && path.dir() !in s.directories { return false }
+	return config.accepts(path.name())
 }
 
 pub fn (s &SourceSelection) tests(uri string, opened []string) ![]string {
 	config := s.config or { return [] }
-	path := LocalPath.from_uri(uri) or { return [] }
-	if !config.accepts(os.file_name(path)) { return [] }
-	dir := s.directories[os.dir(path)] or { return [] }
-	mut tests := []string{}
-	for name in dir.entries {
-		if !config.test_file(name) { continue }
-		entry := dir.entry(name)!
-		if !entry.kind.has(.file) { continue }
-		tests << LocalPath.uri(entry.resolve(dir.fs)!)!
-	}
+	path := Path.from_uri(uri) or { return [] }
+	if !config.accepts(path.name()) { return [] }
+	dir := s.directories[path.dir()] or { return [] }
+	mut tests := dir.tests(config)!.map(it.uri)
 	for overlay in opened {
 		if !config.test_file(overlay) { continue }
-		target := LocalPath.from_uri(overlay) or { continue }
-		if os.dir(target) == dir.path { tests << overlay }
+		target := Path.from_uri(overlay) or { continue }
+		if target.dir() == dir.path { tests << overlay }
 	}
 	sort_unique(mut tests)
 	return tests

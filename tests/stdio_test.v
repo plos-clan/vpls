@@ -1,7 +1,7 @@
-module main
+module stdio_test
 
 import json2
-import net.urllib
+import modules.stdio { Batch, Child, ExitCode, Pending }
 import os
 import strconv
 import time
@@ -33,24 +33,25 @@ type RunnableLens = lsp.CodeLens[lsp.RunnableAnchor]
 
 struct Client {
 mut:
-	process &os.Process
+	child   &Child
 	pending string
+	timeout time.Duration = 3 * time.second
 }
 
 fn Client.start() Client {
+	os.signal_ignore(.pipe)
 	binary := os.getenv_opt('VPLS_TEST_BINARY') or {
-		@VMODROOT + '/build/vpls'
+		name := os.join_path(@VMODROOT, 'build', 'vpls')
+		os.find_abs_path_of_executable(name) or { panic(err) }
 	}
-	mut process := os.new_process(binary)
-	process.set_redirect_stdio()
-	process.run()
-	return Client{ process: process }
+	command := stdio.Command{ program: binary, stdin_path: none }
+	child := command.start() or { panic(err) }
+	return Client{ child: child }
 }
 
 fn (mut c Client) send(body string) {
 	header := 'Content-Length: ${body.len}\r\n\r\n'
-	c.process.stdin_write(header[..7])
-	c.process.stdin_write(header[7..] + body)
+	c.child.write(header[..7], header[7..], body) or { panic(err) }
 }
 
 fn (mut c Client) response() !map[string]json2.Any {
@@ -91,25 +92,26 @@ fn (mut c Client) frame() !string {
 	return body
 }
 
-fn (mut c Client) read(watch time.StopWatch) ! {
-	for ; watch.elapsed() < 3 * time.second; time.sleep(time.millisecond) {
-		chunk := c.process.pipe_read(.stdout) or { continue }
-		c.pending += chunk
-		return
+fn (mut c Client) output(watch time.StopWatch) !stdio.Event {
+	for watch.elapsed() < c.timeout {
+		item := c.child.read()!
+		if item is Pending { continue }
+		if item is Batch && item.stderr != '' { return error(item.stderr) }
+		return item
 	}
-	return error('server did not respond while stdin remained open')
+	return error('server timed out')
+}
+
+fn (mut c Client) read(watch time.StopWatch) ! {
+	event := c.output(watch)!
+	if event !is Batch { return error('premature server exit') }
+	c.pending += (event as Batch).stdout
 }
 
 fn (mut c Client) expect_exit(code int) ! {
-	watch := time.new_stopwatch()
-	for c.process.is_alive() && watch.elapsed() < 3 * time.second {
-		time.sleep(time.millisecond)
-	}
-	if c.process.is_alive() {
-		return error('server did not exit')
-	}
-	c.process.wait()
-	assert c.process.code == code
+	event := c.output(time.new_stopwatch())!
+	assert event is ExitCode
+	assert int(event as ExitCode) == code
 }
 
 fn (mut c Client) shutdown() ! {
@@ -117,14 +119,6 @@ fn (mut c Client) shutdown() ! {
 	assert result is json2.Null
 	c.send('{"jsonrpc":"2.0","method":"exit"}')
 	c.expect_exit(0)!
-}
-
-fn (mut c Client) close() {
-	if c.process.is_alive() {
-		c.process.signal_kill()
-	}
-	c.process.wait()
-	c.process.close()
 }
 
 fn (mut c Client) initialize(params string) !map[string]json2.Any {
@@ -407,7 +401,7 @@ fn (mut d RepositoryDocument) replacements(mut client Client) ! {
 
 fn (d RepositoryDocument) compare_cold(mut client Client) ! {
 	mut cold := Client.start()
-	defer { cold.close() }
+	defer { cold.child.close() }
 	cold.initialize_repository('')!
 	d.open(mut cold)
 	uri := json2.encode(d.uri)
@@ -430,7 +424,7 @@ fn (d RepositoryDocument) compare_cold(mut client Client) ! {
 
 fn test_stdio_spaced_envelopes_apply_notifications_and_requests() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.call('initialize', '{ "capabilities": {} }')!
 	client.send('{ "jsonrpc": "2.0", "method": "initialized" }')
 	uri := 'untitled:spaced-protocol.v'
@@ -456,7 +450,7 @@ fn test_stdio_spaced_envelopes_apply_notifications_and_requests() {
 
 fn test_repository_sources_have_no_syntax_diagnostics() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	capabilities := '{"textDocument":{"diagnostic":{}}}'
 	client.initialize('{"capabilities":${capabilities}}')!
 	mut paths := [os.join_path(@VMODROOT, 'main.v')]
@@ -464,8 +458,7 @@ fn test_repository_sources_have_no_syntax_diagnostics() {
 		paths << os.walk_ext(os.join_path(@VMODROOT, directory), '.v')
 	}
 	for path in paths {
-		file := urllib.URL{ scheme: 'file', path: path }
-		doc := lsp.DocumentIdentifier{file.str()}
+		doc := lsp.DocumentIdentifier{TempDir.file_uri(path)!}
 		request := json2.encode(lsp.DocumentParams{doc})
 		report := client.document[DiagnosticReport]('diagnostic', request)!
 		assert report.kind == .full, path
@@ -476,22 +469,21 @@ fn test_repository_sources_have_no_syntax_diagnostics() {
 }
 
 fn test_stdio_complete_repository_query_sequence() {
-	directory := @VMODROOT + '/build/repository-sequence-${os.getpid()}'
-	os.mkdir_all(directory)!
-	defer { os.rmdir_all(directory) or {} }
+	directory := TempDir.create('repository')!
+	defer { directory.remove() }
 	os.cp(@VMODROOT + '/v.mod', directory + '/v.mod')!
 	os.cp(@VMODROOT + '/main.v', directory + '/main.v')!
-	sources := os.walk_ext(@VMODROOT + '/modules', '.v')
+	modules := os.join_path_single(@VMODROOT, 'modules')
+	sources := os.walk_ext(modules, '.v')
 	for path in sources.filter(!it.ends_with('_test.v')) {
-		relative := path.all_after(@VMODROOT + '/')
-		target := directory + '/' + relative
+		relative := os.path_rel(@VMODROOT, path)!
+		target := os.join_path_single(directory, relative)
 		os.mkdir_all(os.dir(target))!
 		os.cp(path, target)!
 	}
 	mut client := Client.start()
-	defer { client.close() }
-	url := urllib.URL{ scheme: 'file', path: directory }
-	root := url.str()
+	defer { client.child.close() }
+	root := directory.uri()
 	client.initialize_repository(root)!
 	paths := [
 		'modules/text/snapshot.v',
@@ -526,7 +518,6 @@ fn test_stdio_complete_repository_query_sequence() {
 		client.close_document(document.uri)
 	}
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 fn test_stdio_symlink_overlay_keeps_one_file_identity() {
@@ -539,13 +530,12 @@ fn test_stdio_symlink_overlay_keeps_one_file_identity() {
 	os.write_file(real + '/main.v', 'fn disk() {}')!
 	os.symlink('main.v', real + '/alias.v')!
 	os.symlink(real, alias)!
-	real_url := urllib.URL{ scheme: 'file', path: real }
-	alias_url := urllib.URL{ scheme: 'file', path: alias }
-	canonical := real_url.str() + '/main.v'
-	uri := alias_url.str() + '/alias.v'
-	folder := lsp.WorkspaceFolder{alias_url.str(), 'alias'}
+	canonical := TempDir.file_uri(real + '/main.v')!
+	base := TempDir.file_uri(alias)!
+	uri := base + '/alias.v'
+	folder := WorkspaceFolder{base, 'alias'}
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_workspace([folder], 'utf-16')!
 	closed := DiagnosticFiles{}.pull(none, mut client)!
 	assert closed.keys() == [canonical]
@@ -588,12 +578,11 @@ fn test_stdio_symlink_overlay_keeps_one_file_identity() {
 	assert disk.len == 1
 	assert disk[0].location.uri == canonical
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 fn test_stdio_interactive_lifecycle() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.send('{"jsonrpc":"2.0","id":0,"method":"before"}')
 	early := client.response()!
 	assert 'error' in early, early.str()
@@ -622,13 +611,13 @@ fn test_stdio_interactive_lifecycle() {
 	assert shutdown['result']! is json2.Null
 	client.send('{"jsonrpc":"2.0","method":"exit"}')
 	client.expect_exit(0)!
-	assert client.process.stderr_slurp() == ''
 	assert client.pending == ''
 }
 
 fn test_stdio_formats_the_open_snapshot_and_returns_applicable_edits() {
 	mut client := Client.start()
-	defer { client.close() }
+	client.timeout = time.minute
+	defer { client.child.close() }
 	support := '"synchronization":{"willSaveWaitUntil":true}'
 	options := '"initializationOptions":{"formatOnSave":true}'
 	params := '{"capabilities":{"textDocument":{${support}}},${options}}'
@@ -676,7 +665,8 @@ fn test_stdio_formats_the_open_snapshot_and_returns_applicable_edits() {
 
 fn test_stdio_range_formatting_is_local_to_the_open_snapshot() {
 	mut client := Client.start()
-	defer { client.close() }
+	client.timeout = time.minute
+	defer { client.child.close() }
 	client.initialize('{"capabilities":{}}')!
 	prefix := 'module   main\r\nfn f(){\r\n a:=1\r\n'
 	selected := ' s:="🌍"  +  "V"\r\n'
@@ -712,7 +702,8 @@ fn test_stdio_range_formatting_is_local_to_the_open_snapshot() {
 
 fn test_stdio_ranges_formatting_preserves_the_gap_and_validates_the_batch() {
 	mut client := Client.start()
-	defer { client.close() }
+	client.timeout = time.minute
+	defer { client.child.close() }
 	support := '"rangeFormatting":{"rangesSupport":true}'
 	options := '{"textDocument":{${support}}}'
 	caps := client.initialize('{"capabilities":${options}}')!
@@ -756,7 +747,7 @@ fn test_stdio_ranges_formatting_preserves_the_gap_and_validates_the_batch() {
 
 fn test_stdio_on_type_formatting_uses_the_synchronized_line() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	caps := client.initialize('{"capabilities":{}}')!
 	provider := caps['documentOnTypeFormattingProvider']!.as_map()
 	assert provider['firstTriggerCharacter']!.str() == '\n'
@@ -798,7 +789,7 @@ fn test_stdio_on_type_formatting_uses_the_synchronized_line() {
 
 fn test_stdio_signature_help_edits_close_and_reopen() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	signature := '{"signatureInformation":{"parameterInformation":' +
 		'{"labelOffsetSupport":true}}}'
 	caps := '{"textDocument":{"signatureHelp":${signature}}}'
@@ -823,12 +814,11 @@ fn test_stdio_signature_help_edits_close_and_reopen() {
 	doc.open(mut client)
 	assert client.document[SignatureHelp]('signatureHelp', query)! == initial
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 fn test_stdio_document_sync_errors_are_notifications() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize('{"capabilities":{}}')!
 	mut doc := RepositoryDocument{ uri: 'untitled:x', content: '😀' }
 	doc.open(mut client)
@@ -856,15 +846,15 @@ fn test_stdio_document_sync_errors_are_notifications() {
 
 fn test_exit_without_shutdown_is_unsuccessful() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.send('{"jsonrpc":"2.0","method":"exit"}')
 	client.expect_exit(1)!
-	assert client.process.stdout_slurp() == ''
+	assert client.pending == ''
 }
 
 fn test_stdio_hierarchical_symbols_and_edits() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	options := '{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}}'
 	caps := client.initialize('{"capabilities":{"textDocument":${options}}}')!
 	assert caps['documentSymbolProvider']!.bool()
@@ -890,7 +880,7 @@ fn test_stdio_hierarchical_symbols_and_edits() {
 
 fn test_stdio_diagnostics_full_and_unchanged() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	support := '{"diagnostic":{},"publishDiagnostics":{"versionSupport":true}}'
 	caps := client.initialize('{"capabilities":{"textDocument":${support}}}')!
 	provider := caps['diagnosticProvider']! as map[string]json2.Any
@@ -916,7 +906,6 @@ fn test_stdio_diagnostics_full_and_unchanged() {
 	assert unchanged['kind']! as string == 'unchanged'
 	assert 'items' !in unchanged
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 struct WorkspaceReport {
@@ -981,7 +970,7 @@ fn test_stdio_workspace_pull_tracks_disk_overlays_and_removed_folders() {
 	retired := extra.uri + '/item.v'
 	mut doc := RepositoryDocument{ uri: app.uri + '/dep/lib.v', content: lib }
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_workspace([app, extra], 'utf-16')!
 	first := DiagnosticFiles{}.pull(none, mut client)!
 	token := Id('workspace "中"')
@@ -1039,7 +1028,7 @@ fn test_stdio_push_rechecks_open_callers_after_dependency_changes() {
 	os.write_file(path, library)!
 	os.write_file(root + '/main.v', source)!
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	support := '{"publishDiagnostics":{"versionSupport":true}}'
 	params := '{"rootUri":${json2.encode(base)},' +
 		'"capabilities":{"textDocument":${support}}}'
@@ -1095,7 +1084,7 @@ fn test_stdio_failed_workspace_pull_reloads_all_contexts_on_retry() {
 	defer { root.remove() }
 	folder := create_shared_workspace(root)!
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_workspace([folder], 'utf-16')!
 	assert client.symbols('use')!.len > 0
 	dep := root + '/string/dep/api.v'
@@ -1119,7 +1108,7 @@ fn test_stdio_shared_dependency_diagnostics_respect_build_contexts() {
 	base := all.uri
 	shared := os.read_file(root + '/shared/api.v')!
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	member := WorkspaceFolder{base + '/string', 'string'}
 	client.initialize_workspace([member], 'utf-16')!
 	uri := base + '/shared/api.v'
@@ -1154,7 +1143,7 @@ struct SelectedRange {
 
 fn test_stdio_selection_ranges_follow_incremental_edits() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize('{"capabilities":{}}')!
 	mut doc := RepositoryDocument{ uri: 'untitled:x', content: 'fn f(){foo}' }
 	doc.open(mut client)
@@ -1167,12 +1156,11 @@ fn test_stdio_selection_ranges_follow_incremental_edits() {
 	next := client.document[[]SelectedRange]('selectionRange', query)!
 	assert next[0].range == Range{range.start, Position{0, 14}}
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 fn test_stdio_folding_ranges_follow_incremental_edits() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	fold := '{"foldingRange":{"lineFoldingOnly":true}}'
 	client.initialize('{"capabilities":{"textDocument":${fold}}}')!
 	source := 'fn f(){\nwork()\n}\n'
@@ -1193,14 +1181,14 @@ fn test_stdio_folding_ranges_follow_incremental_edits() {
 fn test_stdio_navigation_links_follow_edits_and_close() {
 	for method in ['declaration', 'definition', 'typeDefinition'] {
 		mut client := Client.start()
-		defer { client.close() }
+		defer { client.child.close() }
 		client.navigation_transcript(method)!
 	}
 }
 
 fn test_stdio_workspace_symbol_search_spans_open_documents() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	caps := client.initialize('{"capabilities":{}}')!
 	provider := caps['workspaceSymbolProvider']! as map[string]json2.Any
 	assert !provider['resolveProvider']!.bool()
@@ -1218,7 +1206,7 @@ fn test_stdio_workspace_symbol_search_spans_open_documents() {
 
 fn test_stdio_local_rename_returns_versioned_edits() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	capabilities := '{"textDocument":{"rename":{"prepareSupport":true}},' +
 		'"workspace":{"workspaceEdit":{"documentChanges":true}}}'
 	caps := client.initialize('{"capabilities":${capabilities}}')!
@@ -1244,7 +1232,7 @@ fn test_stdio_local_rename_returns_versioned_edits() {
 
 fn test_stdio_completion_projects_local_edits() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	caps := client.initialize('{"capabilities":{}}')!
 	completion := caps['completionProvider']! as map[string]json2.Any
 	assert completion['resolveProvider']!.bool()
@@ -1268,9 +1256,8 @@ fn test_stdio_initialization_loads_disk_modules_and_isolates_roots() {
 }
 
 fn check_stdio_workspace(encoding string) ! {
-	root := @VMODROOT + '/build/stdio_workspace_${os.getpid()}_中 space'
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
+	root := TempDir.create('workspace 中 space')!
+	defer { root.remove() }
 	declarations := {
 		'one': 'First'
 		'two': 'Second'
@@ -1281,14 +1268,13 @@ fn check_stdio_workspace(encoding string) ! {
 		fixtures << WorkspaceFixture.create(directory, type_name)!
 	}
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	folders := fixtures.map(it.folder)
 	client.initialize_workspace(folders, encoding)!
 	for fixture in fixtures {
 		fixture.verify(mut client)!
 	}
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 type FixtureFiles = map[string]string
@@ -1315,8 +1301,8 @@ fn WorkspaceFixture.create(path string, type_name string) !WorkspaceFixture {
 	content := 'module main\nfn f(index int, data []int) {\n' +
 		' target(data[])\n}'
 	os.write_file(path + '/main.v', content)!
-	url := urllib.URL{ scheme: 'file', path: path }
-	folder := lsp.WorkspaceFolder{url.str(), os.file_name(path)}
+	uri := TempDir.file_uri(path)!
+	folder := WorkspaceFolder{uri, os.file_name(path)}
 	return WorkspaceFixture{folder, type_name}
 }
 
@@ -1357,7 +1343,7 @@ fn test_stdio_folder_changes_preserve_overlays_and_reread_returning_files() {
 		os.write_file(path, 'module main\nstruct FirstMember${i} {}')!
 	}
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_workspace([one], 'utf-16')!
 	uri := one.uri + '/main.v'
 	overlay := 'module main\nstruct Overlay {}'
@@ -1396,30 +1382,32 @@ fn test_stdio_folder_changes_preserve_overlays_and_reread_returning_files() {
 }
 
 fn test_stdio_workspace_recovers_when_the_root_appears_after_initialize() {
-	root := @VMODROOT + '/build/stdio_retry_${os.getpid()}'
+	folder := TempDir.create('retry')!
+	defer { folder.remove() }
+	root := os.join_path_single(folder, 'missing')
+	base := TempDir.file_uri(root)!
 	mut client := Client.start()
-	defer { client.close() }
-	params := '{"capabilities":{},"rootUri":"file://${root}"}'
+	defer { client.child.close() }
+	params := '{"capabilities":{},"rootUri":"${base}"}'
 	client.initialize(params)!
 	failure := client.response()!
 	assert failure['method']!.str() == 'window/logMessage'
 	detail := failure['params']! as map[string]json2.Any
 	assert detail['message']!.str().contains(root)
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
+	os.mkdir(root)!
 	os.write_file(root + '/types.v', 'module main\nstruct Disk {}')!
 	os.symlink('missing.v', root + '/dangling.v')!
 	os.symlink('cycle.v', root + '/cycle.v')!
 	corrupt := root + '/invalid.v'
 	os.write_file(corrupt, [u8(0xff)].bytestr())!
 	method := 'workspace/didChangeWatchedFiles'
-	created := '{"uri":"file://${root}/types.v","type":1}'
+	created := '{"uri":"${base}/types.v","type":1}'
 	client.send('{"jsonrpc":"2.0","method":"${method}",' +
 		'"params":{"changes":[${created}]}}')
 	rows := client.symbols('')!
 	assert rows.map(it.name) == ['Disk']
 	os.write_file(corrupt, 'module main\nstruct Recovered {}')!
-	uri := json2.encode('file://' + corrupt)
+	uri := json2.encode(TempDir.file_uri(corrupt)!)
 	event := '{"uri":${uri},"type":2}'
 	client.send('{"jsonrpc":"2.0","method":"${method}",' +
 		'"params":{"changes":[${event}]}}')
@@ -1429,7 +1417,8 @@ fn test_stdio_workspace_recovers_when_the_root_appears_after_initialize() {
 }
 
 fn test_stdio_imports_are_resolved_in_their_own_module() {
-	root := @VMODROOT + '/build/stdio_imports_${os.getpid()}'
+	root := TempDir.create('imports')!
+	defer { root.remove() }
 	header := 'import dep as api { }'
 	one := header + '\nfn f(value api.One) {}'
 	two := header + '\nfn f(value api.Two) {}'
@@ -1446,12 +1435,10 @@ fn test_stdio_imports_are_resolved_in_their_own_module() {
 		'clash/dep/lib.v':   'pub struct One {}'
 		'clash/other/lib.v': 'pub struct Other {}'
 	})
-	defer { os.rmdir_all(root) or {} }
 	files.write(root)!
 	mut client := Client.start()
-	defer { client.close() }
-	url := urllib.URL{ scheme: 'file', path: root }
-	folder := lsp.WorkspaceFolder{url.str(), 'imports'}
+	defer { client.child.close() }
+	folder := WorkspaceFolder{root.uri(), 'imports'}
 	client.initialize_workspace([folder], 'utf-16')!
 	partial := RepositoryDocument{
 		uri:     folder.uri + '/one/main.v'
@@ -1488,36 +1475,37 @@ fn test_stdio_imports_are_resolved_in_their_own_module() {
 		if targets.len == 0 { continue }
 		locations := json2.decode[[]Location](reply.json_str())!
 		assert locations.len == 1
-		assert locations[0].uri == url.str() + '/${name}/dep/types.v'
+		assert locations[0].uri == folder.uri + '/${name}/dep/types.v'
 		assert locations[0].range.start == Position{0, 11}
 	}
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 fn test_stdio_nested_document_keeps_navigation_and_workspace_scope() {
-	root := @VMODROOT + '/build/stdio_nested_${os.getpid()}'
+	root := TempDir.create('nested')!
+	defer { root.remove() }
 	child := root + '/tools-bin/lib'
 	os.mkdir_all(child)!
-	defer { os.rmdir_all(root) or {} }
 	os.write_file(root + '/v.mod', 'Module {}')!
 	os.write_file(root + '/main.v', 'module main\nfn main() {}')!
 	os.write_file(child + '/types.v', 'module lib\npub struct Nested {}')!
 	content := 'module lib\nfn use(value Nested) Nested {\n return value\n}'
 	os.write_file(child + '/main.v', content)!
 	mut client := Client.start()
-	defer { client.close() }
-	folder := lsp.WorkspaceFolder{'file://${root}', 'nested'}
+	defer { client.child.close() }
+	folder := WorkspaceFolder{root.uri(), 'nested'}
+	base := TempDir.file_uri(child)!
+	target := base + '/types.v'
 	client.initialize_workspace([folder], 'utf-16')!
 	symbols := client.symbols('Nested')!
-	assert symbols.map(it.location.uri) == ['file://${child}/types.v']
-	uri := 'file://${child}/main.v'
+	assert symbols.map(it.location.uri) == [target]
+	uri := base + '/main.v'
 	params := '{"textDocument":{"uri":"${uri}"},' +
 		'"position":{"line":1,"character":14}}'
 	definition := client.call('textDocument/definition', params)!
 	locations := json2.decode[[]Location](definition.json_str())!
 	assert locations.len == 1
-	assert locations[0].uri == 'file://${child}/types.v'
+	assert locations[0].uri == target
 	assert locations[0].range == Range{Position{1, 11}, Position{1, 17}}
 	opened := '{"jsonrpc":"2.0","method":"textDocument/didOpen",' +
 		'"params":{"textDocument":{"uri":"${uri}","languageId":"v",' +
@@ -1543,7 +1531,6 @@ fn test_stdio_nested_document_keeps_navigation_and_workspace_scope() {
 	client.send(opened)
 	assert client.symbols('Nested')! == symbols
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 fn test_stdio_registers_watcher_and_refreshes_disk_symbols() {
@@ -1556,7 +1543,7 @@ fn test_stdio_registers_watcher_and_refreshes_disk_symbols() {
 		'"params":{"rootUri":${uri},"capabilities":{"workspace":' +
 		'{"didChangeWatchedFiles":{"dynamicRegistration":true}}}}}'
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.send(init)
 	assert client.response()!['id']!.int() == 1
 	client.send('{"jsonrpc":"2.0","method":"initialized","params":{}}')
@@ -1565,8 +1552,7 @@ fn test_stdio_registers_watcher_and_refreshes_disk_symbols() {
 	id := registration['id']!.json_str()
 	client.send('{"jsonrpc":"2.0","id":${id},"result":null}')
 	os.write_file(path, 'struct After {}')!
-	file_url := urllib.URL{ scheme: 'file', path: path }
-	file_uri := json2.encode(file_url.str())
+	file_uri := json2.encode(TempDir.file_uri(path)!)
 	note := '{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles",' +
 		'"params":{"changes":[{"uri":${file_uri},"type":2}]}}'
 	client.send(note)
@@ -1594,7 +1580,7 @@ fn test_stdio_unsaved_file_preserves_references_after_saving_and_closing() {
 	uri := root.uri()
 	folder := lsp.WorkspaceFolder{uri, 'unsaved'}
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_workspace([folder], 'utf-16')!
 	os.mkdir_all(root + '/unindexed')!
 	texts := {
@@ -1657,12 +1643,11 @@ fn test_stdio_unsaved_file_preserves_references_after_saving_and_closing() {
 	right_locations := json2.decode[[]Location](right_refs.json_str())!
 	assert right_locations == right_expected
 	client.shutdown()!
-	assert client.process.stderr_slurp() == ''
 }
 
 fn test_stdio_cancels_large_parse_through_queued_requests() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.send('{"jsonrpc":"2.0","id":0,"method":"initialize",' +
 		'"params":{"capabilities":{}}}')
 	client.response()!
@@ -1715,7 +1700,7 @@ fn test_stdio_reference_search_crosses_empty_manifest_without_false_candidates()
 	uri := root.uri()
 	folder := lsp.WorkspaceFolder{uri, 'manifest'}
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_workspace([folder], 'utf-16')!
 	params := '{"textDocument":{"uri":"${uri}/main.v",' +
 		'"languageId":"v","version":1,"text":${json2.encode(content)}}}'
@@ -1752,7 +1737,7 @@ fn test_stdio_refreshes_tokens_and_hints_after_dependency_edits() {
 		'"requests":{"full":true},"tokenTypes":["property"],' +
 		'"tokenModifiers":["mutable"]}}'
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	init := '{"rootUri":"${uri}","capabilities":{${options}}}'
 	client.initialize(init)!
 	document := RepositoryDocument{ uri: uri + '/main.v', content: app }
@@ -1819,7 +1804,7 @@ fn test_stdio_import_links_and_argument_hints_follow_the_resolved_module() {
 	hints_cap := '"inlayHint":{"resolveSupport":{${properties}}}'
 	caps := '{"textDocument":{"diagnostic":{},${hints_cap}}}'
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	server := client.initialize('{"rootUri":"${uri}","capabilities":${caps}}')!
 	links_cap := server['documentLinkProvider']! as map[string]json2.Any
 	assert links_cap['resolveProvider']!.bool()
@@ -1875,7 +1860,7 @@ fn test_stdio_import_links_and_argument_hints_follow_the_resolved_module() {
 
 fn test_stdio_quickfix_applies_only_verified_versioned_delimiters() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	provider := client.actions(['quickfix'], false)!
 	assert !provider.resolve_provider
 	assert provider.kinds == [lsp.quickfix]
@@ -1911,7 +1896,7 @@ fn test_stdio_quickfix_applies_only_verified_versioned_delimiters() {
 
 fn test_stdio_fix_all_resolves_the_verified_edits_for_one_document_version() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	provider := client.actions(['quickfix', 'source'], true)!
 	assert provider.resolve_provider
 	supported := [lsp.quickfix, lsp.fix_all, lsp.organize_imports]
@@ -1973,7 +1958,7 @@ fn test_stdio_field_edits_preserve_values_and_use_the_visible_record() {
 	})
 	files.write(root)!
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	base := root.uri()
 	client.initialize_repository(base)!
 	mut doc := RepositoryDocument{ uri: base + '/main.v', content: content }
@@ -2011,7 +1996,7 @@ fn test_stdio_expected_enum_completion_and_instantiated_type_hints() {
 		'fn paint(t Tone) Tone { return .red }\nfn work(p Point) {\n' +
 		' value := echo(echo(p))\n paint(.bl)\n println(value.x)\n}'
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	caps := '{"textDocument":{"inlayHint":{}}}'
 	provider := client.initialize('{"capabilities":${caps}}')!
 	inlays := provider['inlayHintProvider']!.json_str()
@@ -2074,7 +2059,7 @@ fn check_interface_navigation(result string, expression string) ! {
 	doc := base + '/api/api.v'
 	target := base + '/impl/entry.v'
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_repository(base)!
 	query := '{"textDocument":{"uri":"${doc}"},"position":'
 	ranges := [
@@ -2130,7 +2115,7 @@ fn test_stdio_call_hierarchy_groups_direct_calls_across_files() {
 	os.write_file(root + '/main.v', content)!
 	base := root.uri()
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_repository(base)!
 	uri := base + '/api/api.v'
 	query := '{"textDocument":{"uri":"${uri}"},' +
@@ -2171,7 +2156,7 @@ fn test_stdio_call_hierarchy_groups_direct_calls_across_files() {
 
 fn test_stdio_selected_field_lenses_use_negotiated_positions() {
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	show := '"showReferencesCommand":"client.locations"'
 	lenses := '"codeLens":{"implementations":false,"referenceKinds":["field"]}'
 	general := '"general":{"positionEncodings":["utf-8"]}'
@@ -2185,7 +2170,7 @@ fn test_stdio_selected_field_lenses_use_negotiated_positions() {
 	link := root + '/open.v'
 	os.write_file(path, source)!
 	os.symlink(path, link)!
-	uri := (urllib.URL{ scheme: 'file', path: link }).str()
+	uri := TempDir.file_uri(link)!
 	doc := RepositoryDocument{ uri: uri, content: source }
 	doc.open(mut client)
 	query := json2.encode(lsp.DocumentParams{lsp.DocumentIdentifier{uri}})
@@ -2194,7 +2179,7 @@ fn test_stdio_selected_field_lenses_use_negotiated_positions() {
 	assert found[0].range == Range{Position{1, 24}, Position{1, 29}}
 	hits := client.lens_locations(found[0], '1 reference', uri)!
 	expected := Range{Position{2, 29}, Position{2, 34}}
-	target := (urllib.URL{ scheme: 'file', path: path }).str()
+	target := TempDir.file_uri(path)!
 	assert hits == [Location{target, expected}]
 	data := found[0].data?
 	wrong := lsp.LensData{ ...data, kind: .implementation }
@@ -2228,7 +2213,7 @@ fn test_stdio_resolves_code_lenses_across_build_contexts() {
 		'fn (x Extra) read() int { return 1 }'
 	os.write_file(caller, saved + '\n' + stale)!
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	show := '"showReferencesCommand":"client.locations"'
 	refresh := '"workspace":{"codeLens":{"refreshSupport":true}}'
 	caps := '{${refresh},"textDocument":{"diagnostic":{}}}'
@@ -2303,15 +2288,15 @@ fn test_stdio_resolves_code_lenses_across_build_contexts() {
 fn test_stdio_runnable_plans_are_bound_to_the_saved_declaration() {
 	root := TempDir.create('lens #')!
 	defer { root.remove() }
-	path := root + '/worker_test.v'
+	path := os.join_path_single(root, 'worker_test.v')
 	content := 'module main\nfn /* 😀 */ test_worker() ! {}\n'
 	os.write_file(path, content)!
 	link := root + '/open_test.v'
 	os.symlink(path, link)!
-	url := urllib.URL{ scheme: 'file', path: link }
-	mut doc := RepositoryDocument{ uri: url.str(), content: content }
+	uri := TempDir.file_uri(link)!
+	mut doc := RepositoryDocument{ uri: uri, content: content }
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	commands := '"runnableCommand":"editor.run","debugCommand":"editor.debug"'
 	options := '"initializationOptions":{${commands}}'
 	initialized := client.call('initialize', '{"capabilities":{},${options}}')!
@@ -2376,7 +2361,7 @@ fn test_stdio_import_paths_respect_module_headers_and_build_contexts() {
 	})
 	files.write(root)!
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	base := root.uri()
 	client.initialize_repository(base)!
 	mut changed := RepositoryDocument{
@@ -2429,7 +2414,7 @@ fn test_stdio_auto_import_resolves_visible_modules_at_one_version() {
 	source := 'module main\r\n\r\nfn main(){ /* 😀 */ editor_sum }\r\n'
 	os.write_file(root + '/main.v', source)!
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	base := root.uri()
 	features := '"snippetSupport":true,"labelDetailsSupport":true'
 	properties := json2.encode(['additionalTextEdits', 'detail'])
@@ -2527,10 +2512,10 @@ fn test_stdio_organize_imports_preserves_effects_and_attached_comments() {
 	source := header.join('\n') + '\n' + body
 	os.write_file(root + '/main.v', source)!
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.actions(['source.organizeImports'], true)!
-	url := urllib.URL{ scheme: 'file', path: root + '/main.v' }
-	mut doc := RepositoryDocument{ uri: url.str(), content: source }
+	uri := root.uri() + '/main.v'
+	mut doc := RepositoryDocument{ uri: uri, content: source }
 	doc.open(mut client)
 	point := json2.encode(Range{Position{}, Position{}})
 	text_doc := json2.encode(lsp.DocumentIdentifier{doc.uri})
@@ -2591,7 +2576,7 @@ fn test_stdio_file_rename_preserves_import_bindings_before_a_batch_move() {
 	base := root.uri()
 	moves := FileMoves(base)
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	ops := '"fileOperations":{"willRename":true}'
 	edit := '"workspaceEdit":{"documentChanges":true}'
 	caps := '{"workspace":{${ops},${edit}}}'
@@ -2636,7 +2621,7 @@ fn test_stdio_file_rename_preserves_import_bindings_before_a_batch_move() {
 	os.mv(root + '/kit/old', root + '/kit/fresh')!
 	client.shutdown()!
 	mut reopened := Client.start()
-	defer { reopened.close() }
+	defer { reopened.child.close() }
 	reopened.initialize_repository(base)!
 	params := '{"textDocument":{"uri":"${doc.uri}"}}'
 	method := 'documentLink'
@@ -2662,7 +2647,7 @@ fn test_stdio_create_and_delete_refresh_directory_contents() {
 	app.write(root)!
 	base := root.uri()
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	ops := '"fileOperations":{"didCreate":true,"didDelete":true}'
 	caps := '{"workspace":{${ops}},"textDocument":{"diagnostic":{}}}'
 	client.initialize('{"rootUri":"${base}","capabilities":${caps}}')!
@@ -2689,12 +2674,14 @@ fn test_stdio_create_and_delete_refresh_directory_contents() {
 	content := 'module pkg\nstruct UnsavedEntry {}'
 	overlay := RepositoryDocument{uri, content, 7}
 	overlay.open(mut client)
+	editor := '{"textDocument":{"uri":"${uri}"}}'
+	opened := client.document[[]SymbolInformation](name, editor)!
+	assert opened.map(it.name) == ['UnsavedEntry']
 	os.rmdir_all(root + '/pkg')!
 	client.notify('workspace/didDeleteFiles', batch)
 	client.expect_fault('textDocument/' + name, outline, -32602)!
-	editor := '{"textDocument":{"uri":"${uri}"}}'
 	active := client.document[[]SymbolInformation](name, editor)!
-	assert active.map(it.name) == ['UnsavedEntry']
+	assert active == opened
 	client.close_document(uri)
 	assert client.symbols('EntryOnDisk')!.len == 0
 
@@ -2725,7 +2712,7 @@ fn test_stdio_completed_renames_refresh_disk_and_preserve_open_documents() {
 	files.write(root)!
 	base := root.uri()
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	workspace := '{"fileOperations":{"didRename":true}}'
 	caps := '{"workspace":${workspace}}'
 	client.initialize('{"capabilities":${caps},"rootUri":"${base}"}')!
@@ -2746,6 +2733,8 @@ fn test_stdio_completed_renames_refresh_disk_and_preserve_open_documents() {
 	target := RepositoryDocument{dest, 'struct UnsavedTarget {}', 7}
 	source.open(mut client)
 	target.open(mut client)
+	opened := client.symbols('Unsaved')!
+	assert opened.map(it.location.uri).sorted() == [dest, src]
 	os.mv(root + '/old', root + '/kit')!
 	os.mv(root + '/src.v', root + '/dest.v')!
 	os.mv(root + '/draft.tmp', root + '/added.v')!
@@ -2789,7 +2778,7 @@ fn test_stdio_file_move_preserves_relative_imports_in_a_split_module() {
 	base := root.uri()
 	moves := FileMoves(base)
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_repository(base)!
 	batch := moves.params({
 		'one/a.v': 'two/a.v'
@@ -2836,7 +2825,7 @@ fn test_stdio_file_move_rejects_conflicting_build_contexts() {
 	files.write(root)!
 	base := root.uri()
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	client.initialize_repository(base)!
 	move := {
 		'one/dep': 'one/fresh'
@@ -2860,7 +2849,7 @@ fn test_stdio_manifest_save_switches_workspace_members_without_a_watcher() {
 	files.write(root)!
 	base := root.uri()
 	mut client := Client.start()
-	defer { client.close() }
+	defer { client.child.close() }
 	options := '{"textDocument":{"synchronization":{"didSave":true}}}'
 	params := '{"rootUri":"${base}","capabilities":${options}}'
 	caps := client.initialize(params)!

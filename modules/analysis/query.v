@@ -1,6 +1,7 @@
 module analysis
 
 import modules.vfs { FileId }
+import modules.project as build
 import modules.ast { ImportSummary }
 import modules.hir { Body, BodyId, Region, Span }
 import modules.parser { Parse, ParseBuffer }
@@ -69,6 +70,7 @@ struct PreparedRegion {
 
 @[heap]
 struct Regions {
+	variant  ?build.SourceFile
 	syntax   &Parse @[required]
 	parsing  &ParseBuffer = &ParseBuffer{ limit: 1024 * 1024 }
 	revision &hir.IndexRevision @[required]

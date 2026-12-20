@@ -81,27 +81,38 @@ pub const ambiguous_name = Resolution(Unresolved.ambiguous)
 pub const incomplete_scope = Resolution(Unresolved.incomplete)
 
 struct ModuleBinding {
-mut:
-	local    Resolution = missing_name
-	exported Resolution = missing_name
+	local    Resolution
+	exported Resolution
 }
 
-struct Scope {
-mut:
-	ordered    SortedStrings
-	methods    map[string][]ItemId
-	entries    map[string]Definition
-	duplicates map[string]ModuleBinding
-	complete   bool = true
+fn ModuleBinding.select(w &World, variants []Definition) ModuleBinding {
+	if chosen := w.function_override(variants) {
+		inside := chosen.visible(.local)
+		outside := chosen.visible(.exported)
+		return ModuleBinding{inside, outside}
+	}
+	mut local := missing_name
+	mut exported := missing_name
+	for def in variants {
+		local = local.merge(def.visible(.local))
+		exported = exported.merge(def.visible(.exported))
+	}
+	return ModuleBinding{local, exported}
 }
 
-fn (mut s Scope) include_globals(index &Index) {
+struct ScopeBuilder {
+	Scope
+mut:
+	duplicates map[string][]Definition
+}
+
+fn (mut s ScopeBuilder) include_globals(index &Index) {
 	for slot in index.surface.globals {
 		Definition.collect(mut s, index, slot)
 	}
 }
 
-fn (mut s Scope) include(index &Index) {
+fn (mut s ScopeBuilder) include(index &Index) {
 	for slot, item in index.surface.items {
 		if item.modifiers.has(.scoped) { continue }
 		Definition.collect(mut s, index, slot)
@@ -112,24 +123,36 @@ fn (mut s Scope) include(index &Index) {
 	}
 }
 
-fn (mut s Scope) append(name string, definition Definition) {
+fn (mut s ScopeBuilder) append(name string, definition Definition) {
 	key := Identifier.unescape(name)
 	first := s.entries[key] or {
 		s.entries[key] = definition
 		return
 	}
-	mut binding := s.duplicates[key] or {
-		ModuleBinding{first.visible(.local), first.visible(.exported)}
+	mut variants := s.duplicates[key] or { [first] }
+	variants << definition
+	s.duplicates[key] = variants
+}
+
+fn (mut s ScopeBuilder) finish(w &World) &Scope {
+	for name, variants in s.duplicates {
+		s.bindings[name] = ModuleBinding.select(w, variants)
 	}
-	binding.local = binding.local.merge(definition.visible(.local))
-	public := definition.visible(.exported)
-	binding.exported = binding.exported.merge(public)
-	s.duplicates[key] = binding
+	return &Scope{ ...s.Scope }
+}
+
+struct Scope {
+mut:
+	ordered  SortedStrings
+	methods  map[string][]ItemId
+	entries  map[string]Definition
+	bindings map[string]ModuleBinding
+	complete bool = true
 }
 
 fn (s &Scope) resolve(name string, visibility Visibility) Resolution {
 	if !s.complete { return incomplete_scope }
-	if binding := s.duplicates[name] {
+	if binding := s.bindings[name] {
 		if visibility == .local { return binding.local }
 		return binding.exported
 	}

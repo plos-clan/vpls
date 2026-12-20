@@ -7,20 +7,18 @@ import modules.rpc { Codec, Notification, Payload, Response }
 import modules.server { Session, Silent }
 import modules.text { Position, Range, Snapshot }
 import modules.vfs { Store }
-import net.urllib
+import modules.testkit.io { TempDir }
 import os
 import time
 
 struct InteractionInput {
-	root string
+	root TempDir
 	path string
 	base string
 }
 
 fn InteractionInput.fixture(size int) !InteractionInput {
-	directory := 'vpls-interaction-${os.getpid()}-${size}'
-	root := os.join_path(os.temp_dir(), directory)
-	os.mkdir(root)!
+	root := TempDir.create('interaction')!
 	manifest := "Module { name: 'interaction' workspaces: ['unopened', 'dep*'] }"
 	os.write_file(root + '/v.mod', manifest)!
 	mut imports := []string{}
@@ -66,9 +64,9 @@ fn Probe.new(base string, uri string, revision int) !Probe {
 	prefix := '// shifted 中😀\n'.repeat(revision % 3)
 	extra := (revision / 10) % 2 == 1
 	mut content := base + '\nfn benchmark_revision_probe(seed int) int {\n'
-	content += prefix + ' ${name} := seed\n return ${name}\n}\n'
+	content += prefix + ' ${name} := seed\n return ${name}\n}'
 	boundary := content.len
-	content += 'fn benchmark_revision_barrier() {}\n'
+	content += '\nfn benchmark_revision_barrier() {}\n'
 	if extra {
 		content += 'fn benchmark_revision_extra() {}\n'
 	}
@@ -135,10 +133,8 @@ mut:
 fn Interaction.start(input InteractionInput, workspace bool) !Interaction {
 	provider := Toolchain.system()!.workspace
 	mut session := Session.new(&Store{}, provider)
-	file_url := urllib.URL{ scheme: 'file', path: input.path }
-	root_url := urllib.URL{ scheme: 'file', path: input.root }
-	uri := file_url.str()
-	root := root_url.str()
+	uri := TempDir.file_uri(input.path)!
+	root := input.root.uri()
 	roots := if workspace {
 		'{"rootUri":${json2.encode(root)},'
 	} else {
@@ -219,10 +215,10 @@ fn (mut c Interaction) check_extra(probe Probe) ! {
 		return
 	}
 	snapshot := Snapshot.new(probe.content)!
-	name := 'fn benchmark_revision_extra()'
-	offset := probe.content.last_index(name) or { return error(name) }
+	extra := 'fn benchmark_revision_extra() {}'
+	offset := probe.content.last_index(extra) or { return error(extra) }
 	start := snapshot.position(offset, .utf16)!
-	end := snapshot.position(probe.content.len, .utf16)!
+	end := snapshot.position(offset + extra.len, .utf16)!
 	expected := Location{c.uri, Range{start, end}}
 	if own[0].location != expected {
 		return error('incorrect inserted declaration location')
@@ -306,7 +302,7 @@ fn (b Benchmark) run_interactive() ! {
 	batch := Benchmark{int_max(20, b.iterations / 100)}
 	for size in [10, 100] {
 		input := InteractionInput.fixture(size)!
-		defer { os.rmdir_all(input.root) or { panic(err) } }
+		defer { input.root.remove() }
 		println('interaction modules=${size} bytes=${input.base.len}')
 		for workspace in [true, false] {
 			batch.interaction_mode(input, workspace)!
@@ -384,15 +380,15 @@ fn (b Benchmark) interaction_mode(input InteractionInput, workspace bool) ! {
 		panic('interactive: benchmark expectation failed')
 	}
 	path := input.root + '/unopened/item.v'
-	url := urllib.URL{ scheme: 'file', path: path }
-	if symbols[0].location.uri != url.str() {
+	target := TempDir.file_uri(path)!
+	if symbols[0].location.uri != target {
 		panic('interactive: benchmark expectation failed')
 	}
 }
 
 fn (b Benchmark) run_reference_candidates() ! {
 	fixture := InteractionInput.fixture(100)!
-	defer { os.rmdir_all(fixture.root) or { panic(err) } }
+	defer { fixture.root.remove() }
 	declaration := 'module dep0\npub struct RareTarget {}'
 	content := 'import dep0\nfn use(value dep0.RareTarget) {}'
 	paths := [fixture.root + '/dep0/item.v', fixture.path]
@@ -400,7 +396,7 @@ fn (b Benchmark) run_reference_candidates() ! {
 	mut expected := []Location{}
 	for slot, path in paths {
 		os.write_file(path, texts[slot])!
-		url := urllib.URL{ scheme: 'file', path: path }
+		target := TempDir.file_uri(path)!
 		snapshot := Snapshot.new(texts[slot])!
 		offset := texts[slot].index('RareTarget') or { -1 }
 		if offset < 0 {
@@ -408,12 +404,12 @@ fn (b Benchmark) run_reference_candidates() ! {
 		}
 		start := snapshot.position(offset, .utf16)!
 		end := snapshot.position(offset + 'RareTarget'.len, .utf16)!
-		expected << Location{url.str(), Range{start, end}}
+		expected << Location{target, Range{start, end}}
 	}
 	caller := fixture.root + '/unopened/item.v'
 	os.write_file(caller, content)!
-	url := urllib.URL{ scheme: 'file', path: caller }
-	expected << Location{url.str(), expected[1].range}
+	target := TempDir.file_uri(caller)!
+	expected << Location{target, expected[1].range}
 	input := InteractionInput{ ...fixture, base: content }
 	println('reference-candidates modules=100')
 	mut client := Interaction.start(input, true)!
@@ -445,7 +441,7 @@ fn (b Benchmark) run_reference_candidates() ! {
 fn (b Benchmark) run_workspace_refresh() ! {
 	for size in [100, 1000] {
 		input := InteractionInput.fixture(size)!
-		defer { os.rmdir_all(input.root) or { panic(err) } }
+		defer { input.root.remove() }
 		b.workspace_refresh(input, size)!
 	}
 }
@@ -454,8 +450,8 @@ fn (b Benchmark) workspace_refresh(input InteractionInput, size int) ! {
 	println('workspace-refresh modules=${size}')
 	mut client := Interaction.start(input, true)!
 	path := input.root + '/unopened/refreshed.v'
-	url := urllib.URL{ scheme: 'file', path: path }
-	uri := json2.encode(url.str())
+	target := TempDir.file_uri(path)!
+	uri := json2.encode(target)
 	mut samples := []i64{}
 	for slot in 0 .. int_max(20, b.iterations / 100) {
 		kind := slot % 3 + 1
@@ -486,7 +482,7 @@ fn (b Benchmark) workspace_refresh(input InteractionInput, size int) ! {
 
 fn (b Benchmark) run_memory() ! {
 	input := InteractionInput.fixture(1)!
-	defer { os.rmdir_all(input.root) or { panic(err) } }
+	defer { input.root.remove() }
 	for workspace in [false, true] {
 		b.memory_mode(input, workspace)!
 	}

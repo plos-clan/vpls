@@ -1,12 +1,13 @@
 module main
 
 import json2
-import modules.project { BuildConfig, Discovery, Disk }
+import modules.project { BuildConfig, Discovery }
+import modules.host { Disk }
+import modules.testkit.io { TempDir }
 import modules.rpc { Payload }
 import modules.lsp
 import modules.server { Silent }
 import modules.testkit.protocol { Client, ClientOptions, DocumentMethod }
-import net.urllib
 import os
 import rand
 import rand.wyrand { WyRandRNG }
@@ -62,7 +63,7 @@ mut:
 	overlay ?Consumer
 }
 
-fn WorkspaceSequence.new(root string) !WorkspaceSequence {
+fn WorkspaceSequence.new(root TempDir) !WorkspaceSequence {
 	os.mkdir_all(root + '/unrelated')!
 	manifest := if rand.intn(2)! == 0 { '' } else { 'invalid manifest' }
 	os.write_file(root + '/unrelated/v.mod', manifest)!
@@ -70,8 +71,7 @@ fn WorkspaceSequence.new(root string) !WorkspaceSequence {
 	unrelated := root + '/unrelated/item.v'
 	os.write_file(unrelated, 'module unrelated\n' + decoy)!
 	os.write_file(root + '/v.mod', "Module { name: 'sequence' }")!
-	url := urllib.URL{ scheme: 'file', path: root }
-	base := url.str()
+	base := root.uri()
 	mut libs := []lsp.Location{}
 	for name in ['left', 'right'] {
 		path := '/${name}/library.v'
@@ -130,7 +130,7 @@ fn (mut s WorkspaceSequence) edit() ! {
 
 fn (mut s WorkspaceSequence) save() ! {
 	content := s.overlay or { return }
-	path := project.LocalPath.from_uri(s.uri)!
+	path := TempDir.file_path(s.uri)!
 	os.write_file(path, content.source)!
 	kind := if s.disk == none { 1 } else { 2 }
 	s.disk = content
@@ -150,7 +150,8 @@ fn (mut s WorkspaceSequence) close() ! {
 
 fn (mut s WorkspaceSequence) delete() ! {
 	if s.disk == none { return }
-	os.rm(project.LocalPath.from_uri(s.uri)!)!
+	path := TempDir.file_path(s.uri)!
+	os.rm(path)!
 	s.disk = none
 	s.watch(3)!
 }
@@ -276,11 +277,9 @@ fn WorkspacePlan.replay(path string) ! {
 }
 
 fn (mut p WorkspacePlan) run(guide ?&WorkspaceSearch) ! {
+	root := TempDir.create('sequence 中')!
+	defer { root.remove() }
 	rand.seed([p.seed, p.seed >> 16])
-	name := 'vpls-sequence-${os.getpid()}-${p.seed} 中'
-	root := os.join_path(os.temp_dir(), name)
-	os.mkdir(root)!
-	defer { os.rmdir_all(root) or { panic(err) } }
 	mut session := WorkspaceSequence.new(root)!
 	mut state := session.verify()!
 	for step in p.steps { state = session.apply(step)! }

@@ -47,7 +47,7 @@ fn test_parser_type_contracts() {
 		"p.reset(Lexed.new('x'), .record)\n"
 	probe := directory + '/contract_test.v'
 	output := directory + '/contract'
-	mut command := [@VEXE, '-cc', 'clang', '-gc', 'none', '-nocache']
+	mut command := [@VEXE, '-gc', 'none', '-nocache']
 	command << ['-o', output, probe]
 	for name, body in sources {
 		os.write_file(probe, header + body + '\n}\n')!

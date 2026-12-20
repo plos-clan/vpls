@@ -1,9 +1,10 @@
 module project
 
 import modules.testkit.io { Memory }
-import modules.vfs { FileId, Store }
+import modules.vfs { Path, FileId, Store }
 import modules.parser { EntryPoint }
 import modules.ast { ImportSummary }
+import modules.task { Control }
 
 struct CachedSource {
 	id      FileId
@@ -346,7 +347,9 @@ import missing'
 
 @[heap]
 struct DirectoryReads {
+	indexed_paths []Path
 mut:
+	indexed   []Path
 	counts    map[string]int
 	kinds     map[string]int
 	canonical map[string]int
@@ -358,28 +361,48 @@ struct CountedDirectories {
 	reads &DirectoryReads
 }
 
-fn (f CountedDirectories) canonical(path string) !string {
+fn (f CountedDirectories) canonical(path Path) !Path {
 	mut reads := f.reads
 	reads.canonical[path]++
 	return f.FileSystem.canonical(path)
 }
 
-fn (f CountedDirectories) entries(path string) ![]string {
+fn (f CountedDirectories) entries(path Path) ![]string {
 	mut reads := f.reads
 	reads.counts[path]++
 	return f.FileSystem.entries(path)
 }
 
-fn (f CountedDirectories) kind(path string) !EntryKind {
+fn (f CountedDirectories) kind(path Path) !EntryKind {
 	mut reads := f.reads
 	reads.kinds[path]++
 	return f.FileSystem.kind(path)
 }
 
-fn (f CountedDirectories) read(path string) !string {
+fn (f CountedDirectories) read(path Path) !string {
 	mut reads := f.reads
 	reads.files[path]++
 	return f.FileSystem.read(path)
+}
+
+fn (f CountedDirectories) source_dirs(root Path, _ Control) ?[]Path {
+	mut reads := f.reads
+	reads.indexed << root
+	if f.reads.indexed_paths.len > 0 { return f.reads.indexed_paths }
+	return none
+}
+
+fn test_directory_index_is_only_consulted_for_descendants() {
+	fs := CountedDirectories{discovery_files(), &DirectoryReads{}}
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	env := Discovery{ fs: fs, config: config }
+	mut capture := Capture.open(env, WorkspaceInputs{}, .partial)!
+	leaf := capture.tree.source_dirs('/app/local', .imports)!
+	assert leaf == ['']
+	assert fs.reads.indexed.len == 0
+	dirs := capture.tree.source_dirs('/app', .imports)!
+	assert dirs.sorted() == ['', 'dep', 'local']
+	assert fs.reads.indexed == ['/app']
 }
 
 fn test_discovery_shares_sources_without_sharing_import_contexts() {
@@ -640,6 +663,38 @@ fn test_workspace_symbols_include_sources_of_redirected_entry_module() {
 	assert graph.local == ['file:///source/api.v']
 }
 
+fn test_manifest_members_use_their_own_volume_and_directory() {
+	members := ["'D:/libs/*'", "'/C:/app'", "'/shared'", "'../local'"]
+	manifest := 'Module { workspaces: [' + members.join(', ') + '] }'
+	contents := {
+		'/C:/app/v.mod':         manifest
+		'/C:/app/main.v':        'module main'
+		'/C:/local/item.v':      'module local'
+		'/C:/shared/item.v':     'module shared'
+		'/D:/libs/Mixed/item.v': 'module mixed'
+		'/D:/libs/mixed/item.v': 'module other'
+	}
+	config := BuildConfig.from_platform('windows', 'amd64')!
+	memory := Memory.from_files(contents)
+	fs := CountedDirectories{memory, &DirectoryReads{}}
+	env := Discovery{ fs: fs, config: config }
+	work := env.discover(directories: ['/C:/app'])!
+	assert fs.reads.canonical['/C:/app'] == 0
+	expected := [
+		'file:///C:/app/main.v',
+		'file:///C:/local/item.v',
+		'file:///C:/shared/item.v',
+		'file:///D:/libs/Mixed/item.v',
+		'file:///D:/libs/mixed/item.v',
+	]
+	assert work.graph().local == expected
+	for name in ['Mixed', 'mixed'] {
+		member := '/D:/libs/' + name
+		assert fs.reads.kinds[member] == 1
+		assert fs.reads.canonical[member] == 0
+	}
+}
+
 fn test_manifest_entries_expand_relative_to_the_package_with_cycles() {
 	directories := {
 		'/app':            ['v.mod', 'src', 'packages', 'other']
@@ -744,8 +799,8 @@ fn test_virtual_modules_resolve_only_configured_import_roots() {
 fn test_rename_probes_a_shared_import_once_per_module() {
 	config := BuildConfig.from_platform('linux', 'amd64')!
 	mut moves := PathRenames{}
-	dep := LocalPath('/app/local/dep')
-	moves.add(dep, LocalPath('/app/local/next'))!
+	dep := Path('/app/local/dep')
+	moves.add(dep, Path('/app/local/next'))!
 	mut probes := []int{}
 	for count in [1, 32] {
 		mut memory := discovery_files()
@@ -776,7 +831,7 @@ fn test_rename_resolves_each_parent_once_and_preserves_leaf_symlinks() {
 	env := Discovery.new(fs, config, [])!
 	mut moves := PathRenames{}
 	for name in ['link.v', 'nested'] {
-		moves.add(LocalPath('/alias/' + name), LocalPath('/app/' + name))!
+		moves.add(Path('/alias/' + name), Path('/app/' + name))!
 	}
 	resolved := moves.resolved(env)!
 	assert resolved.forward.project('/app/local/link.v') == '/app/link.v'
@@ -785,7 +840,7 @@ fn test_rename_resolves_each_parent_once_and_preserves_leaf_symlinks() {
 		'/app':   1
 	}
 	fs.reads.canonical.clear()
-	identity := LocalPath('/missing/unchanged.v')
+	identity := Path('/missing/unchanged.v')
 	moves.add(identity, identity)!
 	mut after := EntryPaths{ resolver: env }
 	changed := after.renamed(moves)!
@@ -832,12 +887,120 @@ fn test_conditional_sibling_globals_stay_with_their_compiled_program() {
 		env := Discovery.new(&memory, config, [])!
 		folder := env.discover(directories: ['/app'])!.graph()
 		single := env.discover(files: [caller])!.graph()
-		modules := folder.dependencies(caller)?
+		reach := Reachability.dependencies
+		modules := folder.module_for(caller)?.select(reach)!
 		paths := modules.map(it.path.identity())
-		detached := single.dependencies(caller)?
+		detached := single.module_for(caller)?.select(reach)!
 		single_paths := detached.map(it.path.identity())
 		assert single_paths.len == paths.len
 		assert paths.all(it in single_paths)
 		assert (leaf in paths) == (arch == 'arm64')
+	}
+}
+
+fn test_focused_platform_file_selects_its_own_dependencies() {
+	files := {
+		'/app/v.mod':              "Module { name: 'app' }"
+		'/app/main_linux.c.v':     'module main'
+		'/app/main_default.v':     'module main'
+		'/app/main_windows.c.v':   'module main\nimport child'
+		'/app/child/io_linux.v':   'module child'
+		'/app/child/io_windows.v': 'module child'
+	}
+	fs := Memory.from_files(files)
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	env := Discovery{ fs: fs, config: config }
+	uri := 'file:///app/main_windows.c.v'
+	focus := env.discover(files: [uri])!
+	foreign := 'file:///app/child/io_windows.v'
+	assert focus.files.len == 2
+	assert foreign in focus.files
+	assert uri in focus.files
+	local := env.discover(directories: ['/app'])!
+	assert uri !in local.files
+	assert foreign !in local.files
+	native := 'file:///app/main_linux.c.v'
+	fallback := 'file:///app/main_default.v'
+	assert native in local.files
+	assert fallback !in local.files
+	opened := [uri, fallback, native]
+	graph := env.discover(files: opened)!.graph()
+	assert graph.module_for(uri) == none
+	assert graph.module_for(fallback) == none
+	owner := graph.module_for(native)?
+	program := owner.select(Reachability.dependencies)!
+	assert program.len == 1
+	assert program[0].files == [native]
+	detached := env.discover(files: [fallback])!
+	assert detached.groups[0][0].files == [fallback]
+}
+
+fn test_rename_shares_directory_and_file_reads_across_targets_and_tests() {
+	client := 'module app\nimport lib\nfn run() { lib.read() }'
+	test := 'module lib\nfn test_use() { read() }'
+	files := {
+		'/app/v.mod':                'Module {}'
+		'/app/lib/api.v':            'module lib\npub fn read() {}'
+		'/app/lib/io_test.v':        test
+		'/app/client/run_linux.v':   client
+		'/app/client/run_windows.v': client
+		'/app/other/extra_arm64.v':  'module other'
+	}
+	dirs := [Path('lib'), 'client', 'other']
+	mut reads := &DirectoryReads{ indexed_paths: dirs }
+	fs := CountedDirectories{Memory.from_files(files), reads}
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	source := Discovery{ fs: fs, config: config }
+	query := RenameQuery{'file:///app/lib/api.v', 'read', 'load'}
+	input := WorkspaceInputs{
+		scope:       .consumers
+		index:       &DirectoryCache{ watched: ['/app'] }
+		directories: ['/app']
+		files:       [query.owner]
+	}
+	for pass in 1 .. 3 {
+		result := source.rename_contexts(query, input)!
+		assert result.builds.len == 3
+		assert result.coverage[query.owner] == 3
+		assert reads.indexed == [Path('/app')]
+		assert reads.files['/app/v.mod'] == pass
+		assert reads.files['/app/lib/io_test.v'] == pass
+		assert reads.counts.values().all(it == pass)
+		assert reads.kinds['/app/client'] == 1
+		assert reads.kinds['/app/lib/api.v'] == pass
+		assert reads.kinds.values().all(it <= pass)
+		assert reads.files.values().all(it == pass)
+	}
+	external := &DirectoryCache{ watched: ['/other'] }
+	unwatched := WorkspaceInputs{ ...input, index: external }
+	for _ in 0 .. 2 { source.rename_contexts(query, unwatched)! }
+	assert reads.indexed == ['/app', '/app', '/app']
+	local := RenameQuery{'file:///app/client/run_linux.v', 'run', 'start'}
+	reads.files.clear()
+	reads.kinds.clear()
+	source.rename_contexts(local, files: [local.owner])!
+	assert reads.files['/app/lib/api.v'] == 1
+	assert '/app/lib/io_test.v' !in reads.kinds
+	assert '/app/lib/io_test.v' !in reads.files
+}
+
+fn test_partial_discovery_is_limited_to_read_only_queries() {
+	files := {
+		'/app/v.mod':        'Module {}'
+		'/app/lib/api.v':    'module lib\npub fn read() {}'
+		'/app/missing/io.v': 'module missing'
+	}
+	mut memory := Memory.from_files(files)
+	memory.failures['/app/missing'] = true
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	env := Discovery{ fs: memory, config: config }
+	owner := 'file:///app/lib/api.v'
+	for scope in [WorkspaceScope.symbols, .consumers] {
+		workspace := env.discover(directories: ['/app'], scope: scope)!
+		assert owner in workspace.local
+	}
+	query := RenameQuery{owner, 'read', 'load'}
+	if _ := env.rename_contexts(query, directories: ['/app']) {
+		assert false
 	}
 }

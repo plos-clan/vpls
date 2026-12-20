@@ -1,21 +1,21 @@
 module main
 
+import modules.host { Disk }
 import modules.analysis { Files }
 import modules.project {
 	BuildConfig,
-	Disk,
 	Module,
 	Membership,
 	Discovery,
 }
 import modules.testkit.semantic { ProjectModel }
-import modules.vfs { FileId, Store }
+import modules.vfs { FileId, Path, Store }
 import os
 
 fn Campaign.workspace_corpus(directory string) ! {
-	mut parents := map[string]bool{}
+	mut parents := map[Path]bool{}
 	for path in os.walk_ext(directory, '.v') {
-		parents[os.dir(path)] = true
+		parents[Disk.virtual(os.parent_dir(path))] = true
 	}
 	if parents.len == 0 {
 		return error('corpus contains no V sources')
@@ -34,10 +34,10 @@ fn Campaign.workspace_corpus(directory string) ! {
 	println('directories=${paths.len}; files=${files}; links=${links}')
 }
 
-fn Campaign.check_module(path string, config BuildConfig) !(int, int) {
+fn Campaign.check_module(path Path, config BuildConfig) !(int, int) {
 	fs := Disk{}
 	discovery := Discovery{ fs: fs, config: config }
-	loaded := discovery.discover(directories: [path])!
+	loaded := discovery.discover(directories: [fs.canonical(path)!])!
 	mut store := &Store{}
 	membership := Membership.load(mut store, loaded)!
 	files := membership.groups[0][0].files

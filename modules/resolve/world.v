@@ -8,7 +8,7 @@ import modules.hir {
 	ItemId,
 	SymbolId,
 }
-import modules.project { Module, ModulePath }
+import modules.project { Module, ModulePath, SourceFile }
 import modules.task { Control }
 import modules.lexer { Identifier }
 import modules.vfs { FileId }
@@ -18,13 +18,25 @@ interface DeclarationSource {
 	declarations() &hir.IndexRevision
 }
 
+interface SourceVariant {
+	variant() ?SourceFile
+}
+
 interface IndexInputs {
+	variant(slot int) ?SourceFile
 	index(slot int) &Index
 	candidate(slot int, kind Kind) ?&Index
 }
 
 struct Indexes[T] {
 	rows Pages[T]
+}
+
+fn (s &Indexes[T]) variant(slot int) ?SourceFile {
+	$if T is SourceVariant {
+		return s.rows.at(slot).variant()
+	}
+	return none
 }
 
 fn (s &Indexes[T]) index(slot int) &Index {
@@ -67,7 +79,8 @@ struct ModuleScope {
 	path  ModulePath
 }
 
-fn (group ModuleScope) collect_globals(world &World, mut scope Scope) ? {
+fn (group ModuleScope) collect_globals(world &World,
+	mut scope ScopeBuilder) ? {
 	files := world.inputs
 	for slot in group.start .. group.end {
 		if world.control.checkpoint(0) { return none }
@@ -281,14 +294,37 @@ fn (w &World) symbols(slot int) ?&Scope {
 		if w.control.checkpoint(0) { return none }
 		capacity += w.inputs.index(input).surface.top_names
 	}
-	mut scope := &Scope{}
+	mut scope := ScopeBuilder{}
 	scope.entries.reserve(u32(capacity))
 	for input in module_scope.start .. module_scope.end {
 		if w.control.checkpoint(0) { return none }
 		scope.include(w.inputs.index(input))
 	}
-	facts.names[slot] = scope
-	return scope
+	result := scope.finish(w)
+	facts.names[slot] = result
+	return result
+}
+
+fn (w &World) function_override(variants []Definition) ?Definition {
+	mut selected := variants[0]
+	if selected.kind != .function { return none }
+	mut previous := selected.id.owner.file
+	slot := w.slots[previous].input
+	mut source := w.inputs.variant(slot)?
+	module_name := w.inputs.index(slot).surface.module_name
+	for i in 1 .. variants.len {
+		next := variants[i]
+		file := next.id.owner.file
+		if next.kind != .function || file == previous { return none }
+		previous = file
+		input := w.slots[file].input
+		surface := w.inputs.index(input).surface
+		if surface.module_name != module_name { return none }
+		other := w.inputs.variant(input)?
+		if !source.compatible(other, module_name) { return none }
+		if other < source { selected, source = next, other }
+	}
+	return selected
 }
 
 fn (w &World) globals(module_id int) ?&Scope {
@@ -301,10 +337,11 @@ fn (w &World) globals(module_id int) ?&Scope {
 	} else {
 		w.indexed_links()?.linked(module_id)
 	}
-	mut scope := &Scope{}
+	mut scope := ScopeBuilder{}
 	for slot in providers { w.modules[slot].collect_globals(w, mut scope)? }
-	facts.globals[key] = scope
-	return scope
+	result := scope.finish(w)
+	facts.globals[key] = result
+	return result
 }
 
 fn (w &World) indexed_links() ?&project.ModuleImports {

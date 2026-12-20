@@ -2,6 +2,7 @@ module analysis
 
 import modules.ast { Call, ImportSegment, TokenCursor }
 import modules.task { Control }
+import modules.project as build
 import modules.hir { BodyId, Span, NameSite, HeaderReference }
 import modules.syntax { Element, Walk }
 import modules.text { Encoding, Range }
@@ -31,6 +32,10 @@ pub fn (s Source) index() &hir.Index {
 	return revision.index()
 }
 
+pub fn (s Source) variant() ?build.SourceFile {
+	return s.queries.variant
+}
+
 pub fn (s Source) declarations() &hir.IndexRevision {
 	return s.queries.revision
 }
@@ -42,7 +47,12 @@ fn (s Source) revise(content string, control Control) !Source {
 	parsed := buffer.revise(base, content, control)!
 	mut before := s.queries.revision
 	revision := before.next(parsed.tree)
-	queries := &Regions{ syntax: parsed, revision: revision, parsing: buffer }
+	queries := &Regions{
+		variant:  s.queries.variant
+		syntax:   parsed
+		revision: revision
+		parsing:  buffer
+	}
 	return Source{queries, view}
 }
 

@@ -1,11 +1,11 @@
 module project
 
-import os
+import modules.vfs { Path }
 
 struct Loader {
 	capture &Capture
-	root    string
-	paths   []string
+	root    Path
+	paths   []Path
 	layout  ModuleLayout
 mut:
 	pending   []ModuleLayout
@@ -20,17 +20,17 @@ fn (mut d Loader) schedule(layout ModuleLayout) int {
 	return slot
 }
 
-fn (mut d Loader) load(roots []SourceRoot) ![]ModuleSet {
+fn (mut d Loader) load(roots Roots) ![]ModuleSet {
 	entries := d.pending.len
 	mut modules := ModuleSet{ cap: entries }
 	mut edges := ModuleEdges{ cap: entries }
 	for slot := 0; slot < d.pending.len; slot++ {
-		d.capture.inputs.control.poll(0)!
+		d.capture.tree.inputs.control.poll(0)!
 		layout := d.pending[slot]
 		mut source := d.capture.inventory(layout)!
-		if roots.len == 0 { d.capture.prefetch(source.files)! }
-		known := source.local || slot < entries
-		source.local = known || roots.any(it.contains(layout.base))
+		if roots.len == 0 { d.capture.tree.prefetch(source.files)! }
+		local := slot < entries || roots.includes(layout.base)
+		if local { d.capture.include_module(mut source) }
 		input, active := d.bind(mut source)!
 		edges << active
 		modules << input
@@ -72,10 +72,10 @@ fn (d &Loader) import_edges(modules ModuleSet) ModuleEdges {
 
 fn (mut d Loader) bind(mut source ModuleSources) !(Module[string], []int) {
 	root := source.layout.base
-	header := source.header(mut d.capture)!
+	header := source.header(mut d.capture.tree)!
 	mut conditions := BuildConditions{}
-	platform := d.capture.config.target
-	implicit := d.capture.implicit
+	platform := d.capture.active.target
+	implicit := d.capture.tree.implicit
 	capacity := header.paths.len + implicit.len
 	mut targets := []Directory{cap: capacity}
 	mut links := []int{cap: capacity}
@@ -96,7 +96,7 @@ fn (mut d Loader) bind(mut source ModuleSources) !(Module[string], []int) {
 	}
 	for directory in implicit {
 		if root == directory.path { continue }
-		layout_target := d.capture.import_layout(directory.path)!
+		layout_target := d.capture.tree.import_layout(directory.path)!
 		if layout_target.base == root { continue }
 		links << d.schedule(layout_target)
 		targets << Directory{directory.module_path, layout_target.base}
@@ -119,23 +119,24 @@ fn (mut d Loader) bind(mut source ModuleSources) !(Module[string], []int) {
 }
 
 fn (d &Loader) module_path(directory string) string {
-	if !os.is_abs_path(directory) { return '' }
-	mut base := LocalPath(directory)
+	if !directory.starts_with('/') { return '' }
+	mut base := Path(directory)
 	for {
 		if base in d.capture.loaders || base in d.paths { break }
-		base = base.parent() or { return '' }
+		base = base.dir()
+		if base == '' { return '' }
 	}
-	relative := directory[base.len..].trim_left(os.path_separator)
-	return relative.replace(os.path_separator, '.')
+	relative := directory[base.len..].trim_left('/')
+	return relative.replace('/', '.')
 }
 
 fn (mut d Loader) resolve(importer string, path string) !ModuleLayout {
 	mut c := d.capture
 	mut search := d.search(path)!
-	mut dir := importer
+	mut dir := Path(importer)
 	test := importer.starts_with('file:')
-	if test { dir = os.dir(LocalPath.from_uri(importer)!) }
-	physical := os.is_abs_path(dir)
+	if test { dir = Path.from_uri(importer)!.dir() }
+	physical := dir.starts_with('/')
 	if physical && dir != d.layout.base {
 		local := search.at(dir)!
 		if local.base != '' { return local }
@@ -143,7 +144,7 @@ fn (mut d Loader) resolve(importer string, path string) !ModuleLayout {
 	if test && search.names_directory(dir) {
 		layout := c.site(dir)!.layout
 		mut source := c.inventory(layout)!
-		header := source.header(mut c)!
+		header := source.header(mut c.tree)!
 		if header.module_name == search.parts.last() { return layout }
 	}
 	for root in d.paths {
@@ -151,17 +152,20 @@ fn (mut d Loader) resolve(importer string, path string) !ModuleLayout {
 		if target.base != '' { return target }
 	}
 	if !physical { return ModuleLayout{} }
-	mut current := LocalPath(dir)
+	mut current := dir
+	mut tree := c.tree
 	for {
-		listing := c.known(current)!
+		listing := tree.known(current)!
 		if listing.entries.includes('.v.mod.stop') { return ModuleLayout{} }
-		current = current.parent() or { break }
-		if current !in c.listings && !c.is_directory(current)! { break }
+		current = current.dir()
+		if current == '' { break }
+		known := current in tree.listings
+		if !known && !tree.is_directory(current)! { break }
 		if current in d.paths { continue }
 		found := search.at(current)!
 		if found.base != '' { return found }
 	}
-	if search.parts[0] == os.file_name(d.root) {
+	if search.parts[0] == d.root.name() {
 		return search.find(d.root, search.parts[1..])
 	}
 	return ModuleLayout{}
@@ -174,41 +178,40 @@ fn (d &Loader) search(path string) !&ImportSearch {
 	if !parts.all(it.is_identifier()) {
 		return error('invalid import path: ${path}')
 	}
-	search := &ImportSearch{ tree: c, parts: parts }
+	search := &ImportSearch{ capture: c, parts: parts }
 	c.imports[path] = search
 	return search
 }
 
 struct ImportSearch {
-	tree  &Capture
-	parts []string
+	capture &Capture
+	parts   []string
 mut:
-	found map[string]ModuleLayout
+	found map[Path]ModuleLayout
 }
 
-fn (s &ImportSearch) names_directory(dir string) bool {
-	separator := os.path_separator
-	return dir.ends_with(separator + s.parts.join(separator))
+fn (s &ImportSearch) names_directory(dir Path) bool {
+	return dir.ends_with('/' + s.parts.join('/'))
 }
 
-fn (mut s ImportSearch) at(root string) !ModuleLayout {
+fn (mut s ImportSearch) at(root Path) !ModuleLayout {
 	if known := s.found[root] { return known }
 	target := s.find(root, s.parts)!
 	if target.base != '' { s.found[root] = target }
 	return target
 }
 
-fn (s &ImportSearch) find(root string, parts []string) !ModuleLayout {
-	mut d := s.tree
+fn (s &ImportSearch) find(root Path, parts []string) !ModuleLayout {
+	mut d := s.capture
 	mut current := root
 	for part in parts {
-		listing := d.known(current)!
+		listing := d.tree.known(current)!
 		if !listing.entries.includes(part) { return ModuleLayout{} }
 		entry := listing.entry(part)!
 		if !entry.kind.has(.directory) { return ModuleLayout{} }
-		current = entry.resolve(d.fs)!
+		current = entry.resolve(d.tree.fs)!
 	}
-	layout := d.import_layout(current)!
+	layout := d.tree.import_layout(current)!
 	if d.inventory(layout)!.files.len == 0 { return ModuleLayout{} }
 	return layout
 }

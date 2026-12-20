@@ -296,9 +296,7 @@ pub fn (body &Body) resolve(id ReferenceId) ?LocalId {
 }
 
 pub fn (body &Body) definition_at(offset int) ?LocalMatch {
-	site := if declaration := body.local_sites.at(offset) {
-		declaration
-	} else {
+	site := body.local_sites.at(offset) or {
 		reference := body.reference_sites.at(offset)?
 		id := body.resolve(reference.id)?
 		NameSite[LocalId]{id, reference.selection}

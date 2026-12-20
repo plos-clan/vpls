@@ -1,9 +1,9 @@
 module main
 
+import modules.host { Disk }
 import modules.analysis { Files }
 import modules.project {
 	BuildConfig,
-	Disk,
 	Membership,
 	Discovery,
 }
@@ -14,9 +14,10 @@ fn Campaign.discovery_corpus(args []string) ! {
 	if args.len < 1 {
 		return error('expected entry directory and optional search roots')
 	}
-	path := args[0]
+	path := Disk{}.canonical(Disk.virtual(args[0]))!
 	config := BuildConfig.from_platform('linux', 'amd64')!
-	discovery := Discovery.new(Disk{}, config, args[1..])!
+	roots := args[1..].map(Disk.virtual(it))
+	discovery := Discovery.new(Disk{}, config, roots)!
 	workspace := discovery.discover(directories: [path])!
 	mut store := &Store{}
 	membership := Membership.load(mut store, workspace)!

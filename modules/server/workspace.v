@@ -1,6 +1,7 @@
 module server
 
 import modules.analysis { Project }
+import modules.lexer { Identifier }
 import modules.lsp { FileAnchor }
 import modules.rpc { Fault }
 import modules.project {
@@ -9,6 +10,8 @@ import modules.project {
 	WorkspaceInputs,
 	WorkspaceScope,
 	Membership,
+	Reachability,
+	BuildConfig,
 	Builds,
 	ModuleInputs,
 	WorkspaceGraph,
@@ -60,7 +63,7 @@ fn (mut graph WorkspaceCache) validate(mut documents Documents) !bool {
 	for id in changes {
 		uri := store.uri(id)!
 		opened := store.open_state_changed_since(id, revision)
-		if opened && documents.folders.len == 0 { return false }
+		if opened && documents.folders.paths.len == 0 { return false }
 		new_file := opened && uri !in graph.files
 		visible := store.is_open(id)
 		if new_file && graph.changes_sources(uri, visible) { return false }
@@ -86,7 +89,7 @@ struct WorkspaceRead {
 fn WorkspaceRead.open(mut documents Documents,
 	scope WorkspaceScope) !WorkspaceRead {
 	mut d := &documents
-	global := scope == .consumers && d.folders.len > 0
+	global := scope == .consumers && d.folders.paths.len > 0
 	use_consumers := global || (scope == .symbols && d.consumers != none)
 	previous := if use_consumers { d.consumers } else { d.graph }
 	mut changed := false
@@ -98,11 +101,14 @@ fn WorkspaceRead.open(mut documents Documents,
 		changed = !use_consumers && !valid
 	}
 	mut files := []string{}
-	if d.folders.len == 0 { files = d.store.open_uris() }
+	if d.folders.paths.len == 0 { files = d.store.open_uris() }
+	headers := if global { ImportHeaders(&d.symbols) } else { none }
 	inputs := WorkspaceInputs{
-		...d.workspace_inputs(files)
-		scope:   scope
-		headers: if global { ImportHeaders(&d.symbols) } else { none }
+		directories: d.folders.paths
+		index:       d.directories
+		files:       files
+		scope:       scope
+		sources:     d.files.inputs(headers)
 	}
 	input := d.workspace_source.discover(inputs)!
 	graph := input.graph()
@@ -123,7 +129,7 @@ fn WorkspaceRead.open(mut documents Documents,
 fn WorkspaceRead.local(mut documents Documents) WorkspaceRead {
 	mut d := &documents
 	local := WorkspaceRead{ documents: d }
-	if d.folders.len == 0 && d.graph == none { return local }
+	if d.folders.paths.len == 0 && d.graph == none { return local }
 	return WorkspaceRead.open(mut d, .dependencies) or { local }
 }
 
@@ -150,22 +156,52 @@ fn (read &WorkspaceRead) dependencies(view View) ! {
 	}
 }
 
-fn (read &WorkspaceRead) membership(uri string) !Membership {
+fn (read &WorkspaceRead) membership(uri string,
+	config ?BuildConfig) !Membership {
 	mut d := read.documents
-	if modules := read.graph.dependencies(uri) {
+	if owner := read.graph.module_for(uri, config) {
+		modules := owner.select(Reachability.dependencies)!
 		inputs := read.load([modules])!
 		return read.graph.SourceSelection.membership(inputs)
 	}
-	loaded := read.discover(uri)!
+	loaded := read.discover(uri, config)!
 	membership := Membership.load(mut d.store, loaded)!
 	d.files.seed(loaded.files)
 	return membership
 }
 
-fn (read &WorkspaceRead) discover(uri string) !project.Workspace {
+fn (read &WorkspaceRead) import_uri(uri string, path string) !string {
+	missing := Fault{.request_failed, 'import target is unavailable'}
+	owner := read.graph.module_for(uri) or {
+		graph := read.discover(uri)!.graph()
+		graph.module_for(uri) or { return missing }
+	}
+	return owner.import_uri(path) or { return missing }
+}
+
+fn (read &WorkspaceRead) discover(uri string,
+	config ?BuildConfig) !project.Workspace {
 	d := read.documents
-	input := WorkspaceInputs{ files: [uri], sources: d.files.inputs() }
+	input := WorkspaceInputs{
+		files:   [uri]
+		sources: d.files.inputs(none)
+		config:  config
+	}
 	return d.workspace_source.discover(input)
+}
+
+fn (read &WorkspaceRead) contains_name(uri string, name string) !bool {
+	mut d := read.documents
+	d.files.poll(0)!
+	known := d.store.find(uri, .loaded)
+	content := if id := known {
+		d.project_view(id)!.text.content
+	} else {
+		d.workspace_source.read(uri)!
+	}
+	if Identifier.find(content, name, 0) == none { return false }
+	if known == none { d.store.set_disk(uri, content)! }
+	return true
 }
 
 fn (read &WorkspaceRead) load(sets Builds) ![]ModuleInputs {
@@ -195,7 +231,6 @@ fn (read &WorkspaceRead) stage(uris []string, mut disk DiskChanges) ! {
 		if id != none && read.files.len == 0 { continue }
 		file := read.files[uri] or { project.CapturedFile{} }
 		if id != none && file.disk == none { continue }
-		if id != none && d.store.disk(id) != none { continue }
 		disk[uri] = file.disk or { d.workspace_source.read(uri)! }
 	}
 }

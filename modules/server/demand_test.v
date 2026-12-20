@@ -1,12 +1,12 @@
 module server
 
 import modules.hir { Span }
-import modules.testkit.io { TempDir }
+import modules.testkit.io { Memory, TempDir }
 import modules.testkit.protocol { SymbolModel }
-import modules.host { Toolchain }
+import modules.host { Disk, Toolchain }
 import modules.project {
+	BuildConfig,
 	Discovery,
-	LocalPath,
 	WorkspaceInputs,
 	WorkspaceRoots,
 }
@@ -40,7 +40,7 @@ fn DemandFixture.new() !DemandFixture {
 fn (f DemandFixture) folders(children ...string) !WorkspaceRoots {
 	mut paths := [string(f.root)]
 	for child in children { paths << f.root + '/' + child }
-	return paths.map(LocalPath(it).workspace_root()!)
+	return TempDir.folders(paths)
 }
 
 fn (f DemandFixture) session(extra ...string) !&Session {
@@ -85,12 +85,33 @@ fn test_listing_document_links_skips_project_discovery() {
 }
 
 fn test_resolving_import_links_uses_only_the_module_graph() {
-	fixture := DemandFixture.new()!
-	defer { fixture.root.remove() }
-	mut session := fixture.session()!
-	uri := fixture.uri
-	content := 'module main\nimport dep as local\nimport absent'
-	id := session.documents.store.open(uri, 1, content)!
+	body := 'module main\nimport dep as local\nimport absent'
+	files := {
+		'/app/v.mod':            "Module { name: 'app' }"
+		'/app/main.v':           'module main'
+		'/app/io_nix.c.v':       body
+		'/app/io_windows.c.v':   'module main'
+		'/app/dep/os_linux.v':   'module dep'
+		'/app/dep/os_windows.v': 'module dep'
+	}
+	config := BuildConfig.from_platform('windows', 'amd64')!
+	source := Discovery{ fs: Memory.from_files(files), config: config }
+	mut session := Session.new(&Store{}, source)
+	session.state = .running
+	mut d := &session.documents
+	uri := 'file:///app/io_nix.c.v'
+	main_uri := 'file:///app/main.v'
+	d.store.open(main_uri, 1, 'module main')!
+	id := d.store.open(uri, 1, body)!
+	read := WorkspaceRead.open(mut d, .dependencies)!
+	assert uri in read.graph.files
+	assert read.graph.module_for(uri) == none
+	main := read.graph.module_for(main_uri)?
+	assert main.import_uri('dep') == none
+	program := main.select(project.Reachability.dependencies)!
+	expected := ['file:///app/io_windows.c.v', main_uri]
+	assert program.len == 1
+	assert program[0].files == expected
 	list := protocol.DocumentMethod{ name: 'documentLink' }
 	reply := list.at(mut session, uri, text.Position{})
 	payload := reply.outcome as Payload
@@ -101,7 +122,7 @@ fn test_resolving_import_links_uses_only_the_module_graph() {
 	response := session.handle(request) as Response
 	found := response.outcome as Payload
 	link := found.decode[lsp.DocumentLink[text.Range]]()!
-	assert link.target? == fixture.root.uri() + '/dep/item.v'
+	assert link.target? == 'file:///app/dep/os_linux.v'
 	absent := Request{ ...request, params: Payload.from(links[1]) }
 	missing := session.handle(absent) as Response
 	assert (missing.outcome as rpc.RemoteError).code == -32803
@@ -197,6 +218,46 @@ fn test_bound_calls_skip_export_discovery() {
 	assert session.documents.imports.scopes.len == 0
 }
 
+fn test_imports_and_analysis_follow_the_focused_target() {
+	files := {
+		'/app/v.mod':            "Module { name: 'app' }"
+		'/app/io_windows.v':     'module main'
+		'/app/io_nix.c.v':       'module main'
+		'/app/main.v':           'module main'
+		'/app/io_linux.arm64.v': 'module main'
+		'/app/dep/os_windows.v': 'module dep'
+		'/app/dep/os_linux.v':   'module dep'
+		'/app/dep/cpu_amd64.v':  'module dep'
+		'/app/dep/cpu_arm64.v':  'module dep'
+	}
+	disk := Memory.from_files(files)
+	config := BuildConfig.from_platform('windows', 'amd64')!
+	source := Discovery{ fs: disk, config: config }
+	mut session := Session.new(&Store{}, source)
+	mut d := &session.documents
+	names := ['io_windows.v', 'io_nix.c.v', 'io_linux.arm64.v', 'main.v']
+	uris := names.map('file:///app/' + it)
+	for uri in uris { d.store.open(uri, 1, 'module main\nimport dep')! }
+	windows := ['cpu_amd64.v', 'os_windows.v']
+	linux := ['cpu_amd64.v', 'os_linux.v']
+	arm := ['cpu_arm64.v', 'os_linux.v']
+	expected := [windows, linux, arm, windows, linux]
+	for i, slot in [0, 1, 2, 3, 1] {
+		uri := uris[slot]
+		view := d.view(uri)!
+		snapshot := d.project(view)!
+		mut request := ExportRequest.open(mut d, uri)!
+		group := request.resolve('dep')?
+		paths := expected[i].map('file:///app/dep/' + it)
+		assert group.files == paths
+		assert request.paths.files.len == paths.len
+		assert paths.all(it in request.paths.files)
+		ids := d.store.loaded(paths)!
+		assert ids.all(snapshot.source(it) != none)
+	}
+	assert d.imports.scopes.len == 3
+}
+
 fn test_auto_import_tracks_transitive_cycles_across_directories() {
 	fixture := DemandFixture.new()!
 	defer { fixture.root.remove() }
@@ -253,7 +314,7 @@ fn test_deferred_import_resolves_after_eviction_and_rechecks_the_file() {
 	source := 'module main\nfn probe(x DeferredImport) {}'
 	d.store.open(fixture.uri, 1, source)!
 	session.prime_workspace()!
-	uri := LocalPath.uri(path)!
+	uri := TempDir.file_uri(path)!
 	assert d.imports.includes(uri)
 	method := protocol.DocumentMethod{ name: 'completion' }
 	point := text.Position{1, 'fn probe(x DeferredImport'.len}
@@ -360,7 +421,7 @@ fn test_private_callers_survive_cache_release_and_an_unsynchronized_importer() {
 	importer := client.store.open(fixture.uri, 1, fixture.main)!
 	client.session.documents.lost[importer] = 2
 	prepare := protocol.DocumentMethod{ name: 'prepareCallHierarchy' }
-	uri := LocalPath.uri(path)!
+	uri := TempDir.file_uri(path)!
 	reply := prepare.at(mut client.session, uri, text.Position{1, 3})
 	nodes := (reply.outcome as Payload).decode[[]lsp.HierarchyItem]()!
 	assert nodes.len == 1
@@ -480,7 +541,7 @@ fn test_watched_files_refresh_symbols_references_and_keep_old_snapshots() {
 	before := fixture.query(mut session)!
 	assert before.references(.all)!.len == 3
 	path := fixture.root + '/other/item.v'
-	uri := LocalPath.uri(path)!
+	uri := TempDir.file_uri(path)!
 	os.write_file(path, 'import dep\nfn added(x dep.Item) {}')!
 	packet := '{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles",' +
 		'"params":{"changes":[{"uri":"' + uri + '","type":2}]}}'
@@ -510,17 +571,20 @@ fn test_watch_registration_follows_client_capability_and_reports_failure() {
 	session.handle(Codec{}.decode(packet)!)
 	note := Notification{'initialized', none}
 	action := session.handle(note) as rpc.Request
+	assert session.documents.directories == none
 	assert action.method == 'client/registerCapability'
 	encoded := Codec{}.decode(action.encode())! as rpc.Request
 	params := encoded.params?.decode[lsp.RegistrationParams]()!
 	assert params.registrations.len == 1
 	registration := params.registrations[0]
 	assert registration.method == 'workspace/didChangeWatchedFiles'
-	assert registration.register_options.watchers.len == 1
+	watchers := registration.register_options.watchers
+	assert watchers.any(it.glob_pattern.contains('.gitignore'))
 	rejected := '{"jsonrpc":"2.0","id":"workspace-files",' +
 		'"error":{"code":-32601,"message":"unavailable"}}'
 	failure := session.handle(Codec{}.decode(rejected)!) as Notification
 	assert failure.method == 'window/logMessage'
+	assert session.documents.directories == none
 }
 
 fn test_watched_creation_and_disk_changes_preserve_open_overlays() {
@@ -528,7 +592,7 @@ fn test_watched_creation_and_disk_changes_preserve_open_overlays() {
 	defer { fixture.root.remove() }
 	mut session := fixture.session('other')!
 	path := fixture.root + '/extra.v'
-	uri := LocalPath.uri(path)!
+	uri := TempDir.file_uri(path)!
 	os.write_file(path, 'struct Added {}')!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	assert SymbolModel.search(mut session, 'Added')!.len == 1
@@ -557,7 +621,7 @@ struct ObservedWorkspace {
 fn ObservedWorkspace.system() !ObservedWorkspace {
 	workspace := Toolchain.system()!.workspace
 	return ObservedWorkspace{
-		Discovery: workspace
+		Discovery: Discovery{ ...workspace, workers: 1 }
 		reads:     &WorkspaceReads{}
 	}
 }
@@ -608,14 +672,39 @@ fn test_symbol_search_reuses_dependencies_when_opening_a_peer() {
 	assert provider.reads.resolved.len == 1
 }
 
+fn test_consumer_graph_reads_open_imports_without_disk_access() {
+	files := {
+		'/app/main.v':     'module main'
+		'/app/dep/item.v': 'module dep'
+	}
+	mut fs := Memory.from_files(files)
+	fs.failures['/app/main.v'] = true
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	source := Discovery{ fs: fs, config: config }
+	mut session := Session.new(&Store{}, source)
+	mut d := &session.documents
+	d.folders = WorkspaceRoots.new({
+		'file:///app': vfs.Path('/app')
+	})
+	uri := 'file:///app/main.v'
+	d.store.open(uri, 1, 'module main\nimport dep')!
+	read := WorkspaceRead.open(mut d, .consumers)!
+	assert read.import_uri(uri, 'dep')! == 'file:///app/dep/item.v'
+	assert read.files[uri]!.disk == none
+}
+
 fn test_idle_index_reuses_sources_and_rechecks_dirty_imports() {
 	fixture := DemandFixture.new()!
 	defer { fixture.root.remove() }
-	mut session := fixture.session()!
+	provider := ObservedWorkspace.system()!
+	mut session := Session.new(&Store{}, provider)
+	session.state = .running
 	mut docs := &session.documents
+	docs.folders = fixture.folders()!
 	uri := fixture.uri
 	session.prime_workspace()!
 	initial := docs.consumers?
+	assert initial.warmed
 	assert uri in docs.symbols.entries
 	docs.store.open(uri, 1, fixture.main)!
 	session.prime_workspace()!
@@ -632,7 +721,7 @@ fn test_reference_filter_rechecks_changed_and_unsaved_tests() {
 	fixture := DemandFixture.new()!
 	defer { fixture.root.remove() }
 	path := fixture.root + '/dep/extra_test.v'
-	uri := LocalPath.uri(path)!
+	uri := TempDir.file_uri(path)!
 	os.write_file(path, 'module dep')!
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
@@ -671,16 +760,22 @@ fn test_implicit_toolchain_dependency_resolves_without_explicit_import() {
 	shadow := 'module builtin\npub fn unbuffer_stdout() {}'
 	os.write_file(fixture.root + '/builtin/shadow.v', shadow)!
 	mut session := fixture.session()!
-	content := 'fn main() { unbuffer_stdout() }'
+	content := 'fn main() { unbuffer_stdout()\nexit(0) }'
 	mut documents := &session.documents
 	id := documents.store.open(fixture.uri, 1, content)!
 	current := documents.project(documents.store.view(id)!)!
-	link := current.definition(id, content.index('unbuffer_stdout')?)?
-	target := current.source(link.target.symbol.owner.file)?
-	assert target.view.uri.ends_with('/builtin/printing.c.v')
-	selection := link.target.selection
-	name := target.view.text.content[selection.start..selection.end]
-	assert name == 'unbuffer_stdout'
+	expected := {
+		'unbuffer_stdout': '/builtin/printing.c.v'
+		'exit':            '/builtin/builtin.c.v'
+	}
+	for name, path in expected {
+		link := current.definition(id, content.index(name)?)?
+		target := current.source(link.target.symbol.owner.file)?
+		assert target.view.uri.ends_with(path)
+		selection := link.target.selection
+		body := target.view.text.content
+		assert body[selection.start..selection.end] == name
+	}
 	assert documents.symbols.entries.len == 0
 }
 
@@ -721,7 +816,7 @@ fn test_local_selection_preserves_platform_default_replacement() {
 	mut session := fixture.session('other')!
 	assert SymbolModel.search(mut session, 'Default')!.len == 1
 	native := fixture.root + '/other/target_' + os.user_os() + '.v'
-	uri := LocalPath.uri(native)!
+	uri := TempDir.file_uri(native)!
 	mut store := session.documents.store
 	store.open(uri, 1, 'struct Unsaved {}')!
 	test_uri := fixture.root.uri() + '/other/target_test.v'
@@ -768,7 +863,7 @@ fn test_local_selection_keeps_initial_hidden_directory_policy() {
 	path := fixture.root + '/.hidden'
 	os.mkdir_all(path)!
 	os.write_file(path + '/item.v', 'struct Hidden {}')!
-	uri := LocalPath.uri(path + '/item.v')!
+	uri := TempDir.file_uri(path + '/item.v')!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	assert SymbolModel.search(mut session, 'Hidden')!.len == 0
 	os.write_file(fixture.root + '/.visible.v', 'struct Visible {}')!
@@ -800,7 +895,7 @@ fn test_unrelated_disk_events_preserve_interactive_project() {
 	session.documents.store.open(fixture.uri, 1, fixture.main)!
 	before := fixture.query(mut session)!
 	path := fixture.root + '/other/extra.v'
-	uri := LocalPath.uri(path)!
+	uri := TempDir.file_uri(path)!
 	os.write_file(path, 'struct Unrelated {}')!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	after := fixture.query(mut session)!
@@ -819,7 +914,7 @@ fn test_disk_creation_updates_previously_missing_import() {
 	assert before.project.definition(before.file, before.offset) == none
 	os.mkdir_all(fixture.root + '/missing')!
 	path := fixture.root + '/missing/item.v'
-	uri := LocalPath.uri(path)!
+	uri := TempDir.file_uri(path)!
 	os.write_file(path, 'module missing\npub struct Item {}')!
 	session.documents.refresh_workspace([lsp.FileEvent{uri, .created}])!
 	after := fixture.query(mut session)!
@@ -833,11 +928,11 @@ fn test_catalog_updates_merge_batch_and_preserve_query_results() {
 	before := SymbolModel.search(mut session, '')!
 	mut events := []lsp.FileEvent{}
 	mut added := []string{}
-	count := project.disk_workers * 2 + 1
+	count := session.documents.workspace_source.workers * 2 + 1
 	for index in 0 .. count {
 		path := fixture.root + '/other/added_${index}.v'
 		os.write_file(path, 'struct Added${index} {}')!
-		uri := LocalPath.uri(path)!
+		uri := TempDir.file_uri(path)!
 		events << lsp.FileEvent{uri, .created}
 		added << path
 	}
@@ -1049,7 +1144,7 @@ fn test_unreachable_manifest_does_not_block_references() {
 	]
 	assert found.map(it.uri) == expected
 	assert found.len == 3
-	uri := LocalPath.uri(other + '/item.v')!
+	uri := TempDir.file_uri(other + '/item.v')!
 	assert documents.store.id(uri) == none
 }
 
@@ -1064,7 +1159,7 @@ fn test_empty_manifest_is_a_project_boundary_for_reference_candidates() {
 	query := fixture.query(mut session)!
 	found := query.references(.all)!
 	assert found.len == 3
-	uri := LocalPath.uri(other + '/item.v')!
+	uri := TempDir.file_uri(other + '/item.v')!
 	assert !found.any(it.uri == uri)
 }
 
@@ -1102,7 +1197,7 @@ fn test_import_added_on_disk_or_in_overlay_adds_a_caller() {
 		fixture := DemandFixture.new()!
 		defer { fixture.root.remove() }
 		path := fixture.root + '/other/item.v'
-		uri := LocalPath.uri(path)!
+		uri := TempDir.file_uri(path)!
 		os.write_file(path, 'fn unrelated(item int) {}')!
 		mut session := fixture.session('caller', 'other')!
 		mut documents := &session.documents
@@ -1232,7 +1327,7 @@ fn test_reference_scope_is_reused_when_switching_targets_within_its_inputs() {
 	next := ProjectPosition{ ...query, offset: main.index('Next')? }
 	found := next.references(.all)!
 	uris := [
-		LocalPath.uri(caller_path)!,
+		TempDir.file_uri(caller_path)!,
 		fixture.root.uri() + '/dep/item.v',
 		fixture.uri,
 	]
@@ -1376,8 +1471,8 @@ fn test_method_visibility_limits_reference_search_to_eligible_modules() {
 	fixture := DemandFixture.new()!
 	defer { fixture.root.remove() }
 	dir := fixture.root + '/dep'
-	uri := LocalPath.uri(dir + '/item.v')!
-	peer := LocalPath.uri(dir + '/peer.v')!
+	uri := TempDir.file_uri(dir + '/item.v')!
+	peer := TempDir.file_uri(dir + '/peer.v')!
 	caller := fixture.root.uri() + '/caller/item.v'
 	declaration := 'module dep\npub struct Item {}\nfn (x Item) hidden() {}' +
 		'\npub fn keep[T](x T) T { return x }'
@@ -1425,12 +1520,12 @@ fn test_global_receiver_follows_the_active_program_after_entry_edits() {
 	os.write_file(fixture.root + '/other/item.v', provider)!
 	os.write_file(fixture.root + '/main.v', main)!
 	config := project.BuildConfig.from_platform('linux', 'amd64')!
-	discovery := Discovery.new(project.Disk{}, config, [])!
+	discovery := Discovery.new(Disk{}, config, [])!
 	mut session := Session.new(&Store{}, discovery)
 	mut documents := &session.documents
 	documents.folders = fixture.folders()!
 	documents.store.open(fixture.uri, 1, main)!
-	uri := LocalPath.uri(fixture.root + '/dep/item.v')!
+	uri := TempDir.file_uri(fixture.root + '/dep/item.v')!
 	at := dep.index('tick()')?
 	cases := ['amd64', 'arm64', 'linux && !arm64', '!(linux || amd64)']
 	for index, flag in cases {

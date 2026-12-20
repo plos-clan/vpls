@@ -1,10 +1,9 @@
 module main
 
-import io { Reader, Writer }
 import json2
 import modules.rpc { Codec, Id, Payload, Request, Response }
 import modules.testkit.streams { Buffer }
-import modules.transport
+import modules.transport { Stream }
 import os
 import rand
 
@@ -50,10 +49,7 @@ fn Campaign.protocol_packet() ! {
 	result := decoded.outcome as Payload
 	assert result.decode[Parameters]()! == params
 	mut buffer := &Buffer{ write_size: 1 + rand.intn(64)! }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	config := transport.Config{ input: input, output: output }
-	mut stream := transport.Stream.new(config)!
+	mut stream := Stream.new(buffer, buffer)
 	stream.send(body)!
 	assert Campaign.read_frame(buffer.output)! == body
 	mut bytes := body.bytes()
@@ -106,10 +102,7 @@ fn Campaign.read_frame(bytes []u8) !string {
 		input:     bytes
 		read_size: 1 + rand.intn(128)!
 	}
-	limits := transport.Limits{ header_bytes: 1024, content_bytes: 65536 }
-	input := Reader(buffer)
-	output := Writer(buffer)
-	config := transport.Config{ input: input, output: output, limits: limits }
-	mut stream := transport.Stream.new(config)!
+	limits := transport.Limits.new(1024, 65536, 8192)!
+	mut stream := Stream.new(buffer, buffer, limits)
 	return stream.receive()
 }

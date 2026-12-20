@@ -1,6 +1,6 @@
 module project
 
-import modules.vfs { DiskChanges, Store, FileId }
+import modules.vfs { DiskChanges, Store, FileId, Path }
 import modules.sequence { SortedStrings }
 import modules.ast { ImportSummary }
 
@@ -20,14 +20,26 @@ fn (group Module[T]) linked(active bool) Module[T] {
 struct ModuleLayout {
 	base string
 pub:
-	subdirs []string
+	subdirs Roots
 }
 
-fn (l ModuleLayout) owner(path string) ModuleLayout {
-	if path == l.base || l.subdirs.any(SourceRoot(it).contains(path)) {
+fn (l ModuleLayout) owner(path Path) ModuleLayout {
+	if path == l.base || l.subdirs.includes(path) {
 		return l
 	}
 	return ModuleLayout{ base: path }
+}
+
+fn (l ModuleLayout) importable_from(caller Path) bool {
+	mut dir := Path(l.base)
+	for {
+		parent := dir.dir()
+		if parent == '' { break }
+		if parent.encloses(caller) { break }
+		if dir.name() == 'internal' { return false }
+		dir = parent
+	}
+	return true
 }
 
 pub type ModulePath = &ResolvedModule | string
@@ -198,6 +210,26 @@ fn (modules ModuleSet) require_sources(store &Store, disk &DiskChanges) ! {
 	}
 }
 
+fn (modules ModuleSet) consumers_of(uri string) !ModuleSet {
+	for index, group in modules {
+		if uri !in group.files { continue }
+		links := ModuleImports.from(modules)!
+		return modules.select(index, .consumers, &links)
+	}
+	return []
+}
+
+fn (modules ModuleSet) select(index int, direction Reachability,
+	links &ModuleImports) ModuleSet {
+	mut required := [index]
+	if direction == .consumers { links.extend(mut required, direction) }
+	if required.len == modules.len { return modules }
+	links.extend(mut required, .dependencies)
+	if required.len == modules.len { return modules }
+	required.sort()
+	return required.map(modules[it])
+}
+
 pub fn (modules ModuleSet) inputs(store &Store) !ModuleInputs {
 	mut inputs := ModuleInputs{ cap: modules.len }
 	for group in modules {
@@ -223,19 +255,6 @@ pub enum Reachability {
 struct ModuleSlot {
 	context int
 	index   int
-}
-
-fn (s ModuleSlot) select(g &WorkspaceGraph, via ?Reachability) !ModuleSet {
-	modules := g.contexts[s.context]
-	direction := via or { return modules }
-	links := g.imports(s.context)!
-	mut required := [s.index]
-	if direction == .consumers { links.extend(mut required, direction) }
-	if required.len == modules.len { return modules }
-	links.extend(mut required, .dependencies)
-	if required.len == modules.len { return modules }
-	required.sort()
-	return required.map(modules[it])
 }
 
 pub struct WorkspaceFile {
@@ -266,6 +285,7 @@ mut:
 	by_context map[int]&ModuleImports
 }
 
+@[heap]
 pub struct WorkspaceGraph {
 	SourceSelection
 	links &ContextLinks = &ContextLinks{}
@@ -275,30 +295,33 @@ pub:
 	local    SortedStrings
 }
 
+pub fn (g &WorkspaceGraph) owns(uri string) bool {
+	if g.local.includes(uri) { return true }
+	path := Path.from_uri(uri) or { return false }
+	return g.roots.includes(path)
+}
+
 pub fn (g &WorkspaceGraph) membership(uri string) WorkspaceFile {
 	return g.files[uri] or { WorkspaceFile{} }
 }
 
 pub fn (g &WorkspaceGraph) builds(uri string, via ?Reachability) !Builds {
-	file := g.files[uri] or { return [] }
+	file := g.membership(uri)
 	mut sets := Builds{ cap: file.slots.len }
-	for slot in file.slots { sets << slot.select(g, via)! }
+	for slot in file.slots {
+		owner := GraphModule{g, slot}
+		sets << owner.select(via)!
+	}
 	return sets
 }
 
-pub fn (g &WorkspaceGraph) dependencies(uri string) ?ModuleSet {
-	file := g.files[uri] or { return none }
+pub fn (g &WorkspaceGraph) module_for(uri string,
+	config ?BuildConfig) ?GraphModule {
+	if config != none && g.config != config { return none }
+	if config == none && g.focus != '' && g.focus != uri { return none }
+	file := g.membership(uri)
 	if file.slots.len != 1 { return none }
-	return file.slots[0].select(g, Reachability.dependencies) or { none }
-}
-
-pub fn (g &WorkspaceGraph) import_uri(uri string, path string) ?string {
-	file := g.files[uri] or { return none }
-	context := file.context()?
-	links := g.imports(context) or { return none }
-	caller := file.slots[0].index
-	target := links.bindings[caller][path] or { return none }
-	return g.contexts[context][target].files[0] or { none }
+	return GraphModule{g, file.slots[0]}
 }
 
 fn (g &WorkspaceGraph) imports(context int) !&ModuleImports {
@@ -307,4 +330,25 @@ fn (g &WorkspaceGraph) imports(context int) !&ModuleImports {
 	imports := ModuleImports.from(g.contexts[context])!
 	links.by_context[context] = &imports
 	return &imports
+}
+
+@[noinit]
+pub struct GraphModule {
+	graph &WorkspaceGraph
+	slot  ModuleSlot
+}
+
+pub fn (m GraphModule) import_uri(path string) ?string {
+	context := m.slot.context
+	links := m.graph.imports(context) or { return none }
+	target := links.bindings[m.slot.index][path] or { return none }
+	return m.graph.contexts[context][target].files[0] or { none }
+}
+
+pub fn (m GraphModule) select(via ?Reachability) !ModuleSet {
+	g, s := m.graph, m.slot
+	modules := g.contexts[s.context]
+	direction := via or { return modules }
+	links := g.imports(s.context)!
+	return modules.select(s.index, direction, links)
 }

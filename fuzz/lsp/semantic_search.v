@@ -8,8 +8,9 @@ import hash { sum64_string }
 import os
 import os.filelock
 import rand
+import time
 
-enum SemanticTarget as u8 {
+enum SemanticTarget {
 	imports
 	diagnostics
 	tuple
@@ -53,7 +54,7 @@ struct SemanticWorld {
 	arch        string
 	files       ModuleFiles
 	imports     ImportProgram
-	diagnostics DiagnosticProbes
+	diagnostics []DiagnosticProbe
 	domains     []EnumType
 }
 
@@ -161,7 +162,7 @@ fn (mut s SemanticSession) check(target SemanticTarget,
 		s.update(program.gate, program.source(state.route))!
 		return program.verify(mut s.client, state.route)
 	}
-	probes := world.diagnostics
+	probes := DiagnosticProbes(world.diagnostics)
 	s.update(probe_schema, probes.schema(state.mask))!
 	report := s.client.pull(probe_document, s.report)!
 	s.report = report.result_id
@@ -182,7 +183,7 @@ fn (s &SemanticSession) next_target() !SemanticTarget {
 
 struct TraceSample {
 	trace    SemanticTrace
-	features Features
+	features []int
 }
 
 struct SemanticSearch {
@@ -197,7 +198,7 @@ fn (mut s SemanticSearch) apply(mut session SemanticSession,
 	step SemanticStep) !bool {
 	session.trace.steps << step
 	bit := u32(1) << int(step.target)
-	mut fresh := Features{}
+	mut fresh := []int{}
 	if session.visited & bit == 0 {
 		session.check(step.target, *session.trace.start)!
 		s.coverage.observe(mut fresh)
@@ -283,7 +284,7 @@ fn (mut s SemanticSearch) replay(trace SemanticTrace) ! {
 }
 
 struct PathSample {
-	features Features
+	features []int
 	length   int @[required]
 	counts   []u64
 }
@@ -383,12 +384,12 @@ fn (mut c ProjectCorpus) load(db &SemanticArchive, run &ArchivedRun) ! {
 	}
 }
 
-fn (mut c ProjectCorpus) merge(sample PathSample) !Features {
+fn (mut c ProjectCorpus) merge(sample PathSample) ![]int {
 	if sample.features.len == 0 { return error('missing features') }
 	if sample.features.len != sample.counts.len {
 		return error('path counts')
 	}
-	mut fresh := Features{}
+	mut fresh := []int{}
 	mut coverage := &c.search.coverage
 	for slot, bit in sample.features {
 		count := sample.counts[slot]
@@ -420,7 +421,8 @@ fn (mut c ProjectCorpus) save() ! {
 	for seed in search.seeds { writer.include(seed, hits) }
 	archive := SemanticArchive{c.build, writer.worlds, writer.runs}
 	content := json2.encode(archive)
-	temp := '${path}.${os.getpid()}.tmp'
+	temp := '${path}.${os.getpid()}.${time.sys_mono_now()}.tmp'
+	defer { os.rm(temp) or {} }
 	os.write_file(temp, content)!
 	os.rename(temp, path)!
 	c.stamp = sum64_string(content, 0)

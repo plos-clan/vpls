@@ -1,38 +1,49 @@
 module project
 
-import os
+import modules.vfs { Path, PathResolver }
+
+interface EntryNames {
+	entry_path(input Path) !Path
+}
+
+pub interface EntryResolver {
+	PathResolver
+	EntryNames
+}
 
 pub struct EntryPaths {
 pub:
-	resolver PathResolver @[required]
+	resolver EntryResolver @[required]
 mut:
-	parents map[string]string
+	parents map[vfs.Path]vfs.Path
 }
 
-fn (mut paths EntryPaths) entry(path string) !LocalPath {
-	dir := os.dir(path)
+fn (mut paths EntryPaths) destination(path Path) !Path {
+	dir := path.dir()
+	if dir == '' { return paths.resolver.resolve_path(path) }
 	parent := paths.parents[dir] or {
 		resolved := paths.resolver.resolve_path(dir)!
 		paths.parents[dir] = resolved
 		resolved
 	}
-	return LocalPath(path).rebase(dir, parent)
+	return path.rebase(dir, parent)
 }
 
 pub fn (mut paths EntryPaths) resolve_uri(uri string) !string {
-	path := LocalPath.from_uri(uri)!
-	return LocalPath.uri(paths.entry(path)!)
+	path := Path.from_uri(uri)!
+	target := paths.destination(path)!
+	return paths.resolver.entry_path(target)!.uri()
 }
 
 pub fn (mut paths EntryPaths) renamed(moves &PathRenames) ![]string {
 	mut uris := []string{cap: moves.forward.len * 2}
 	for old, new in moves.forward {
 		if old == new { continue }
-		from := paths.entry(old)!
-		to := paths.entry(new)!
+		from := paths.destination(old)!
+		to := paths.resolver.entry_path(paths.destination(new)!)!
 		if from == to { continue }
-		uris << LocalPath.uri(from)!
-		uris << LocalPath.uri(to)!
+		uris << from.uri()!
+		uris << to.uri()!
 	}
 	return uris
 }

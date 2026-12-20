@@ -1,5 +1,6 @@
 module project
 
+import modules.vfs { Path }
 import os
 import modules.ast { Imports }
 import modules.syntax { Element }
@@ -29,33 +30,36 @@ mut:
 }
 
 fn (mut r ModuleRelocation) index(input WorkspaceInputs) ! {
-	mut dirs := map[string]bool{}
+	mut dirs := map[Path]bool{}
 	mut roots := r.before.folders(input.directories)!
-	mut files := SourcePaths{}
+	mut files := map[Path]bool{}
 	for uri in input.files {
 		if !uri.starts_with('file:') { continue }
-		path := LocalPath.from_uri(uri)!
+		path := Path.from_uri(uri)!
 		files[path] = true
-		if roots.len == 0 { dirs[os.dir(path)] = true }
+		if roots.len == 0 { dirs[path.dir()] = true }
 	}
-	if roots.len == 0 {
-		for path, _ in r.paths.forward {
-			kind := r.before.fs.kind(path) or { continue }
-			if kind == .directory { roots << SourceRoot(path) }
-			if kind == .file { dirs[os.dir(path)] = true }
-		}
-	}
+	if roots.len == 0 { r.moved_roots(mut roots, mut dirs) }
 	for root in roots {
-		children := r.before.import_directories(root, .workspace)!
-		for child in children { dirs[os.join_path_single(root, child)] = true }
+		children := r.before.tree.source_dirs(root, .all)!
+		for child in children { dirs[root.join(child)] = true }
 	}
 	for dir, _ in dirs { r.collect(dir, mut files)! }
 	for path, _ in files { r.include(path)! }
 }
 
-fn (r &ModuleRelocation) collect(dir string, mut files SourcePaths) ! {
-	r.before.inputs.control.poll(0)!
-	listing := r.before.listing(dir) or {
+fn (r &ModuleRelocation) moved_roots(mut roots Roots,
+	mut dirs map[Path]bool) {
+	for path, _ in r.paths.forward {
+		kind := r.before.tree.fs.kind(path) or { continue }
+		if kind == .directory { roots << path }
+		if kind == .file { dirs[path.dir()] = true }
+	}
+}
+
+fn (r &ModuleRelocation) collect(dir Path, mut files map[Path]bool) ! {
+	r.before.tree.inputs.control.poll(0)!
+	listing := r.before.tree.listing(dir) or {
 		if os.is_not_exist(err) { return }
 		return err
 	}
@@ -66,14 +70,15 @@ fn (r &ModuleRelocation) collect(dir string, mut files SourcePaths) ! {
 	}
 }
 
-fn (mut r ModuleRelocation) include(path string) ! {
-	r.before.inputs.control.poll(0)!
-	source := r.before.site(os.dir(path))!
+fn (mut r ModuleRelocation) include(path Path) ! {
+	r.before.tree.inputs.control.poll(0)!
+	source := r.before.site(path.dir())!
 	base := source.layout.base
 	source.loader.schedule(source.layout)
 	new := r.paths.forward.project(path)
 	active := new.ends_with('.v')
-	dest := if active { r.after.site(os.dir(new))! } else { source }
+	mut dest := source
+	if active { dest = r.after.site(new.dir())! }
 	fallback := r.paths.forward.project(base)
 	target := if active { dest.layout.base } else { fallback }
 	mut module := r.modules[base] or {
@@ -83,11 +88,9 @@ fn (mut r ModuleRelocation) include(path string) ! {
 	}
 	if target != module.target { module.target = fallback }
 	if !active { return }
-	uri := LocalPath.uri(path)!
-	inputs := r.before.inputs
-	content := inputs.overlay(uri) or {
-		inputs.disk(uri) or { r.before.fs.read(path)! }
-	}
+	uri := path.uri()!
+	inputs := r.before.tree.inputs
+	content := inputs.overlay(uri) or { r.before.tree.fs.read(path)! }
 	header := inputs.parsing.imports(content, inputs.control)!
 	module.files[uri] = HeaderFile{content, header.tree.root(), dest}
 }
@@ -109,7 +112,7 @@ fn (mut r ModuleRelocation) resident_name(layout ModuleLayout) !string {
 	base := layout.base
 	mut name := ''
 	for uri in source.files {
-		path := LocalPath.from_uri(uri)!
+		path := Path.from_uri(uri)!
 		if r.paths.reverse.project(path) != path { continue }
 		member := r.resident(uri, base)!
 		if member == '' { continue }
@@ -123,7 +126,7 @@ fn (mut r ModuleRelocation) resident(uri string, base string) !string {
 	if group := r.modules[base] {
 		if file := group.files[uri] { return file.root.module_name() }
 	}
-	return r.before.file(uri)!.module_name
+	return r.before.tree.file(uri)!.module_name
 }
 
 struct ModuleMoves {
@@ -139,7 +142,7 @@ fn (mut m ModuleMoves) check(source ModuleSite, context ?&Loader,
 	mut routes := map[string]&ModuleTransfer{}
 
 	for uri, file in m.files {
-		relocation.before.inputs.control.poll(0)!
+		relocation.before.tree.inputs.control.poll(0)!
 		layout := file.dest.layout
 		home := context or { file.dest.loader }
 		mut transfer := routes[layout.base] or {
@@ -188,7 +191,7 @@ fn (mut t ModuleTransfer) edits(root Element) ![]Replacement {
 }
 
 fn (t &ModuleTransfer) spelling(name string) !string {
-	t.relocation.before.inputs.control.poll(0)!
+	t.relocation.before.tree.inputs.control.poll(0)!
 	old := t.source.loader.resolve(t.source.layout.base, name)!
 	if old.base == '' { return name }
 	t.source.loader.schedule(old)
@@ -203,14 +206,14 @@ fn (t &ModuleTransfer) spelling(name string) !string {
 	}
 	loader := t.dest.loader
 	if loader.resolve(caller, name)!.base == target { return name }
-	mut path := loader.capture.module_directory(target)!
+	mut path := loader.capture.tree.module_directory(target)!
 	mut suffix := ''
 	for {
-		part := os.file_name(path)
+		part := path.name()
 		if !part.is_identifier() { break }
 		suffix = if suffix == '' { part } else { part + '.' + suffix }
 		if loader.resolve(caller, suffix)!.base == target { return suffix }
-		path = os.dir(path)
+		path = path.dir()
 	}
 	return error('cannot resolve moved import ${name} from ${caller}')
 }
@@ -223,11 +226,10 @@ fn (mut t ModuleTransfer) module_name(name string) !string {
 	merged := t.relocation.paths.forward.project(old) != dest.base
 	if merged { next = t.relocation.resident_name(dest)! }
 	if next == '' && name != 'main' {
-		from := t.relocation.before.module_directory(old)!
-		if os.file_name(from) == name {
-			folder := t.relocation.after.module_directory(dest.base)!
-			next = os.file_name(folder)
-		}
+		from := t.relocation.before.tree.module_directory(old)!
+		if from.name() != name { return name }
+		folder := t.relocation.after.tree.module_directory(dest.base)!
+		next = folder.name()
 	}
 	if !next.is_identifier() { next = name }
 	t.names[name] = next

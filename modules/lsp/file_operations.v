@@ -1,6 +1,7 @@
 module lsp
 
-import modules.project { LocalPath, PathRenames }
+import modules.vfs { Path }
+import modules.project { PathRenames }
 
 pub struct FileOperations[T] {
 	did_create  T @[json: 'didCreate']
@@ -37,8 +38,14 @@ type FileProviders = FileOperations[?FileRegistration]
 
 const v_sources = FileFilter{ pattern: FilePattern{'**/*.v', 'file'} }
 const directories = FileFilter{ pattern: FilePattern{ matches: 'folder' } }
-const v_documents = FileFilter{
-	pattern: FilePattern{ glob: '**/{*.v,*.vv,*.vsh,v.mod,.v.mod.stop}' }
+const metadata = project.workspace_metadata.join(',')
+const file_glob = '**/{*.v,*.vv,*.vsh,${metadata}}'
+const v_documents = FileFilter{ pattern: FilePattern{ glob: file_glob } }
+const watcher = FileSystemWatcher{'**/{*.v,${metadata}}'}
+pub const workspace_files = Registration{
+	id:               'workspace-files'
+	method:           'workspace/didChangeWatchedFiles'
+	register_options: FileWatchOptions{[watcher]}
 }
 
 const entry_changes = FileRegistration{[v_documents, directories]}
@@ -63,8 +70,8 @@ pub type RenameFilesParams = FileOperationParams[FileRename]
 pub fn (params RenameFilesParams) paths() !PathRenames {
 	mut moves := PathRenames{}
 	for file in params.files {
-		old := LocalPath.from_uri(file.old_uri)!
-		new := LocalPath.from_uri(file.new_uri)!
+		old := Path.from_uri(file.old_uri)!
+		new := Path.from_uri(file.new_uri)!
 		moves.add(old, new)!
 	}
 	return moves

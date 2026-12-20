@@ -1,11 +1,9 @@
 module server
 
-import modules.testkit.io { TempDir }
+import modules.testkit.io { Memory }
 import modules.testkit.protocol { SymbolModel, DocumentMethod }
-import os
-import modules.host { Toolchain }
 import modules.lsp { LinkSupport, NavigationCapabilities }
-import modules.project { LocalPath, Module }
+import modules.project { BuildConfig, Discovery, Module }
 import modules.rpc { Payload, RemoteError }
 import modules.text { Encoding, Position }
 import modules.vfs { FileId, Store }
@@ -139,26 +137,22 @@ fn test_reference_target_switch_rechecks_excluded_homonym_projects() {
 }
 
 fn test_peer_becomes_a_caller_through_a_new_alias() {
-	root := @VMODROOT + '/build/reference-roots-${os.getpid()}'
-	for dir in ['a', 'dep', 'c'] {
-		os.mkdir_all(root + '/' + dir)!
-	}
-	defer { os.rmdir_all(root) or { panic(err) } }
-	os.write_file(root + '/v.mod', 'Module {}')!
-	os.write_file(root + '/c/v.mod', "Module { base_url: '..' }")!
-	definition := 'module dep\npub struct Image {}\npub fn (i Image) find() {}'
+	dep := 'module dep\npub struct Image {}\npub fn (i Image) find() {}'
 	caller := 'import dep\nfn use(x dep.Image) { x.find() }'
 	other := 'module c\nfn use(x Item) { x.find() }'
-	os.write_file(root + '/dep/item.v', definition)!
-	os.write_file(root + '/a/item.v', caller)!
-	os.write_file(root + '/c/item.v', other)!
-	mut session := Session.new(&Store{}, Toolchain.system()!.workspace)
-	session.state = .running
-	session.documents.folders = [LocalPath(root).workspace_root()!]
-	uri := 'file://' + root + '/a/item.v'
+	files := {
+		'/app/v.mod':      'Module {}'
+		'/app/c/v.mod':    "Module { base_url: '..' }"
+		'/app/dep/item.v': dep
+		'/app/a/item.v':   caller
+		'/app/c/item.v':   other
+	}
+	uri := 'file:///app/a/item.v'
+	fixture := RenameFixture.new(files, uri, '/app')!
+	mut session := fixture.session
 	view := session.documents.view(uri)!
 	point := view.text.position(caller.index('find')?, .utf16)!
-	other_uri := 'file://' + root + '/c/item.v'
+	other_uri := 'file:///app/c/item.v'
 	other_id := session.documents.store.open(other_uri, 1, other)!
 	first := references.at(mut session, uri, point)
 	assert (first.outcome as Payload).decode[[]lsp.Location]()!.len == 2
@@ -168,7 +162,7 @@ fn test_peer_becomes_a_caller_through_a_new_alias() {
 	session.documents.lost.delete(other_id)
 
 	alias := 'module c\nimport dep\npub type Item = dep.Image'
-	session.documents.store.open('file://' + root + '/c/alias.v', 1, alias)!
+	session.documents.store.open('file:///app/c/alias.v', 1, alias)!
 	warm := references.at(mut session, uri, point)
 	session.documents.consumers = none
 	cold := references.at(mut session, uri, point)
@@ -183,43 +177,38 @@ fn test_peer_becomes_a_caller_through_a_new_alias() {
 }
 
 fn test_multi_root_references_preserve_contextual_imports_in_a_shared_module() {
-	root := TempDir.create('contexts')!
-	defer { root.remove() }
-	shared := root + '/shared'
-	shared_uri := root.uri() + '/shared/item.v'
-	os.mkdir_all(shared)!
-	contract := 'module shared\nimport dep\npub fn use(x dep.Item) {}'
-	os.write_file(shared + '/item.v', contract)!
-	mut folders := []string{}
-	for name in ['one', 'two'] {
-		path := root + '/' + name
-		os.mkdir_all(path + '/dep')!
-		os.write_file(path + '/v.mod', 'Module {}')!
-		os.write_file(path + '/dep/item.v', 'module dep\npub struct Item {}')!
-		caller := 'import shared\nfn f() { shared.use() }'
-		os.write_file(path + '/main.v', caller)!
-		folders << path
+	shared := 'module shared\nimport dep\npub fn use(x dep.Item) {}'
+	shared_uri := 'file:///shared/item.v'
+	folders := ['/one', '/two']
+	mut sources := {
+		'/shared/item.v': shared
 	}
-	mut session := Session.new(&Store{}, Toolchain.system()!.workspace)
-	session.state = .running
-	session.documents.folders = folders.map(LocalPath(it).workspace_root()!)
+	caller := 'import shared\nfn f() { shared.use() }'
+	for path in folders {
+		sources[path + '/v.mod'] = 'Module {}'
+		sources[path + '/dep/item.v'] = 'module dep\npub struct Item {}'
+		sources[path + '/main.v'] = caller
+	}
+	fixture := RenameFixture.new(sources, shared_uri, ...folders)!
+	mut session := fixture.session
 	assert SymbolModel.search(mut session, 'Item')!.len == 2
 	for folder in folders {
-		uri := LocalPath.uri(folder + '/dep/item.v')!
-		result := references.at(mut session, uri, Position{1, 12})
+		uri := 'file://' + folder + '/dep/item.v'
+		point := Position{1, 12}
+		result := references.at(mut session, uri, point)
 		hits := (result.outcome as Payload).decode[[]lsp.Location]()!
 		expected := [uri, shared_uri]
 		assert hits.map(it.uri) == expected.sorted()
-		response := rename_in_workspace(mut session, uri, Position{1, 12}, 'Record')
+		response := rename_in_workspace(mut session, uri, point, 'Record')
 		failure := response.outcome as RemoteError
 		assert failure.code == -32803
 		assert failure.message.contains('workspace contexts')
 	}
 
-	uri := LocalPath.uri(folders[0] + '/main.v')!
+	uri := 'file:///one/main.v'
 	result := rename_in_workspace(mut session, uri, Position{1, 17}, 'visit')
 	edit := (result.outcome as Payload).decode[lsp.WorkspaceEdit]()!
-	mut files := folders.map(LocalPath.uri(it + '/main.v')!)
+	mut files := folders.map('file://' + it + '/main.v')
 	files << shared_uri
 	assert edit.changes?.keys().sorted() == files.sorted()
 	for file in files {
@@ -319,28 +308,55 @@ fn test_private_method_in_a_template_instantiated_by_its_consumer() {
 	assert changes.all(it.new_text == 'visit')
 }
 
+struct RenameFixture {
+	fs      &Memory
+	session &Session
+	uri     string
+}
+
+fn RenameFixture.new(files map[string]string, uri string,
+	roots ...string) !RenameFixture {
+	fs := Memory.from_files(files)
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	source := Discovery{ fs: fs, config: config }
+	mut session := Session.new(&Store{}, source)
+	session.state = .running
+	folders := project.Folders{ added: roots.map(vfs.Path(it).uri()!) }
+	mut d := &session.documents
+	d.folders = d.folders.update(source, folders)!
+	return RenameFixture{fs, session, uri}
+}
+
+fn (f RenameFixture) edits(point Position, name string) ![]string {
+	mut session := f.session
+	response := rename_in_workspace(mut session, f.uri, point, name)
+	result := response.outcome
+	if result is RemoteError {
+		assert result.code == -32803
+		return error(result.message)
+	}
+	edit := (result as Payload).decode[lsp.WorkspaceEdit]()!
+	if changes := edit.changes { return changes.keys().sorted() }
+	return error('expected workspace edits')
+}
+
 fn test_rename_resolves_each_test_in_its_own_module() {
-	root := TempDir.create('tests')!
-	defer { root.remove() }
-	base := root + '/lib/dep/'
-	os.mkdir_all(base)!
-	os.write_file(root + '/v.mod', 'Module {}')!
-	decl := 'module dep\npub fn read() {}'
-	os.write_file(base + 'item.v', decl)!
-	os.write_file(base + 'empty_test.v', '')!
 	external := 'import dep\nfn test_use() { dep.read() }'
 	internal := 'module dep\nfn test_use() { read() }'
 	shadow := 'module dep_test\nfn read() {}\nfn test_use() { read() }'
-	os.write_file(base + 'public_test.v', external)!
-	os.write_file(base + 'private_test.v', internal)!
-	os.write_file(base + 'shadow_test.v', shadow)!
-	provider := Toolchain.system()!.workspace
-	mut session := Session.new(&Store{}, provider)
-	session.state = .running
-	session.documents.folders = [LocalPath(root).workspace_root()!]
-	uri := LocalPath.uri(base)!
+	files := {
+		'/app/v.mod':                  'Module {}'
+		'/app/lib/dep/item.v':         'module dep\npub fn read() {}'
+		'/app/lib/dep/empty_test.v':   ''
+		'/app/lib/dep/public_test.v':  external
+		'/app/lib/dep/private_test.v': internal
+		'/app/lib/dep/shadow_test.v':  shadow
+	}
+	uri := 'file:///app/lib/dep/'
 	caller := uri + 'public_test.v'
 	source := uri + 'item.v'
+	fixture := RenameFixture.new(files, source, '/app')!
+	mut session := fixture.session
 	expected := [source, uri + 'private_test.v', caller].sorted()
 	point := Position{1, 7}
 	closed := rename_in_workspace(mut session, source, point, 'load')
@@ -357,4 +373,287 @@ fn test_rename_resolves_each_test_in_its_own_module() {
 	reply := references.at(mut session, source, point)
 	hits := (reply.outcome as Payload).decode[[]lsp.Location]()!
 	assert hits.map(it.uri) == [source, caller, uri + 'unsaved_test.v']
+}
+
+fn test_external_workspace_member_includes_its_tests_in_references() {
+	test := 'module library\nfn test_read() { read() }'
+	files := {
+		'/app/v.mod':           "Module { workspaces: ['../library'] }"
+		'/library/v.mod':       'Module {}'
+		'/library/item.v':      'module library\npub fn read() {}'
+		'/library/item_test.v': test
+	}
+	uri := 'file:///library/item.v'
+	fixture := RenameFixture.new(files, uri, '/app')!
+	mut session := fixture.session
+	targets := [uri, 'file:///library/item_test.v']
+	point := Position{1, 7}
+	reply := references.at(mut session, uri, point)
+	hits := (reply.outcome as Payload).decode[[]lsp.Location]()!
+	assert hits.map(it.uri) == targets
+	assert fixture.edits(point, 'load')! == targets
+}
+
+fn test_platform_references_cover_the_caller_and_select_matching_tests() {
+	caller := 'module lib\nfn use() { read() }'
+	test := 'module lib\nfn test_use() { read() }'
+	files := {
+		'/lib/api.v':              'module lib\npub fn read() {}'
+		'/lib/use_linux.v':        caller
+		'/lib/use_windows.v':      caller
+		'/lib/use_linux_test.v':   test
+		'/lib/use_windows_test.v': test
+	}
+	config := BuildConfig.from_platform('windows', 'amd64')!
+	source := Discovery{ fs: Memory.from_files(files), config: config }
+	mut session := Session.new(&Store{}, source)
+	session.state = .running
+	base := 'file:///lib/'
+	windows := base + 'use_windows.v'
+	linux := base + 'use_linux.v'
+	mut store := session.documents.store
+	store.open(linux, 1, caller)!
+	point := Position{1, 11}
+	decl := base + 'api.v'
+	test_uri := base + 'use_linux_test.v'
+	peer_test := base + 'use_windows_test.v'
+	all := [decl, linux, test_uri, windows, peer_test]
+	WorkspaceRead.open(mut session.documents, .dependencies)!
+	first := rename_in_workspace(mut session, linux, point, 'load')
+	initial := (first.outcome as Payload).decode[lsp.WorkspaceEdit]()!
+	assert initial.changes?.keys().sorted() == all
+
+	store.open(windows, 1, caller)!
+	native := [decl, windows, peer_test]
+	foreign := [decl, linux, test_uri, windows]
+	expected := {
+		windows: native
+		linux:   foreign
+	}
+	for uri in [windows, linux, windows] {
+		reply := references.at(mut session, uri, point)
+		hits := (reply.outcome as Payload).decode[[]lsp.Location]()!
+		assert hits.map(it.uri) == expected[uri]
+	}
+	rename := rename_in_workspace(mut session, linux, point, 'load')
+	edits := (rename.outcome as Payload).decode[lsp.WorkspaceEdit]()!
+	assert edits.changes? == initial.changes?
+}
+
+fn test_rename_rejects_shared_calls_to_platform_specific_declarations() {
+	decl := 'module lib\npub fn read() {}'
+	files := {
+		'/lib/use.v':         'module lib\nfn use() { read() }'
+		'/lib/api_linux.v':   decl
+		'/lib/api_windows.v': decl
+	}
+	fixture := RenameFixture.new(files, 'file:///lib/api_linux.v')!
+	fixture.edits(Position{1, 7}, 'load') or {
+		assert err.msg().contains('workspace contexts')
+		return
+	}
+	assert false
+}
+
+fn test_rename_checks_platform_and_test_dependencies() {
+	manifest := "Module { workspaces: ['member'] }"
+	peer := 'module peer\nimport lib\n'
+	caller := 'fn use() { lib.read() }'
+	test := 'fn test_use() { lib.read() }'
+	nested := 'module nested\nimport lib\n'
+	leaf := 'module leaf\nimport lib\n' + caller
+	files := {
+		'/app/v.mod':                    manifest
+		'/app/member/v.mod':             'Module {}'
+		'/app/member/main.v':            'import peer'
+		'/app/lib/api.v':                'module lib\npub fn read() {}'
+		'/app/peer/base.v':              'module peer'
+		'/app/peer/use_windows.v':       peer + 'import nested\n' + caller
+		'/app/peer/use_test.v':          peer + test
+		'/app/nested/base.v':            'module nested'
+		'/app/nested/io_arm64.v':        nested + caller
+		'/app/nested/io_linux.v':        nested + 'fn run() { lib.read() }'
+		'/app/nested/io_windows_test.v': 'module nested\nimport leaf'
+		'/app/leaf/use.v':               leaf
+	}
+	uri := 'file:///app/lib/api.v'
+	fixture := RenameFixture.new(files, uri, '/app')!
+	expected := [
+		'file:///app/leaf/use.v',
+		uri,
+		'file:///app/nested/io_arm64.v',
+		'file:///app/nested/io_linux.v',
+		'file:///app/peer/use_test.v',
+		'file:///app/peer/use_windows.v',
+	]
+	assert fixture.edits(Position{1, 7}, 'load')! == expected
+}
+
+fn test_rename_follows_manifest_subdirs_without_workspace_folders() {
+	caller := 'module lib\nfn use() { read() }'
+	test := 'module lib\nfn test_use() { read() }'
+	manifest := "Module { subdirs: ['parts'] }"
+	files := {
+		'/lib/v.mod':                       manifest
+		'/lib/api.v':                       'module lib\npub fn read() {}'
+		'/lib/parts/io/use_windows.v':      caller
+		'/lib/parts/io/use_windows_test.v': test
+	}
+	uri := 'file:///lib/api.v'
+	fixture := RenameFixture.new(files, uri)!
+	expected := [
+		uri,
+		'file:///lib/parts/io/use_windows.v',
+		'file:///lib/parts/io/use_windows_test.v',
+	]
+	point := Position{1, 7}
+	assert fixture.edits(point, 'load')! == expected
+	mut fs := fixture.fs
+	fs.failures['/lib/parts/io'] = true
+	if _ := fixture.edits(point, 'load') {
+		assert false
+	}
+}
+
+fn test_rename_checks_architecture_tests_on_the_declaring_platform() {
+	decl := 'module lib\npub fn read() {}'
+	files := {
+		'/lib/api_linux.v':     decl
+		'/lib/api_windows.v':   decl
+		'/lib/io_arm64_test.v': 'module lib\nfn load() {}'
+	}
+	fixture := RenameFixture.new(files, 'file:///lib/api_windows.v')!
+	fixture.edits(Position{1, 7}, 'load') or {
+		assert err.msg().contains('already declared')
+		return
+	}
+	assert false
+}
+
+fn test_rename_requires_coverage_of_relevant_default_sources() {
+	files := {
+		'/lib/api.v':         'module lib\npub fn read() {}'
+		'/lib/use_linux.v':   'module lib\nfn use() {}'
+		'/lib/use_default.v': 'module lib\nfn use() { read() }'
+	}
+	uri := 'file:///lib/api.v'
+	fixture := RenameFixture.new(files, uri)!
+	point := Position{1, 7}
+	if _ := fixture.edits(point, 'load') {
+		assert false
+	}
+	mut store := fixture.session.documents.store
+	store.open('file:///lib/io_windows.v', 1, 'module lib')!
+	expected := [uri, 'file:///lib/use_default.v']
+	assert fixture.edits(point, 'load')! == expected
+}
+
+fn test_rename_preserves_standalone_script_ownership() {
+	content := 'fn read() {}\nfn use() { read() }'
+	files := {
+		'/app/other.v':   'module main\nfn read() {}'
+		'/app/task.vsh':  content
+		'/app/sample.vv': content
+	}
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	source := Discovery{ fs: Memory.from_files(files), config: config }
+	mut session := Session.new(&Store{}, source)
+	session.state = .running
+	mut store := session.documents.store
+	point := Position{0, 4}
+	for uri in ['file:///app/task.vsh', 'file:///app/sample.vv'] {
+		store.open(uri, 1, content)!
+		reply := rename_in_workspace(mut session, uri, point, 'load')
+		edits := (reply.outcome as Payload).decode[lsp.WorkspaceEdit]()!
+		assert edits.changes?.keys() == [uri]
+		assert edits.changes?[uri].len == 2
+	}
+}
+
+fn test_rename_ignores_unrelated_modules_and_limits_private_search() {
+	api := 'module lib\npub fn read() {}\nfn write() {}'
+	other := 'module other\nfn read() {}'
+	files := {
+		'/app/v.mod':              'Module {}'
+		'/app/lib/api.v':          api
+		'/app/other/io_linux.v':   other
+		'/app/other/io_default.v': other
+	}
+	uri := 'file:///app/lib/api.v'
+	fixture := RenameFixture.new(files, uri, '/app')!
+	point := Position{1, 7}
+	assert fixture.edits(point, 'load')! == [uri]
+	mut fs := fixture.fs
+	caller := 'module other\nimport lib\nfn use() { lib.read() }'
+	fs.contents['/app/other/io_default.v'] = caller
+	if _ := fixture.edits(point, 'load') {
+		assert false
+	}
+	fs.failures['/app/other'] = true
+	assert fixture.edits(Position{2, 4}, 'save')! == [uri]
+}
+
+fn test_private_rename_only_checks_candidates_in_the_owner_module() {
+	api := 'module lib\nimport dep\nfn write(x dep.Item) {}'
+	test := 'module lib\nimport dep\nfn test_io() { write(dep.Item{}) }'
+	caller := 'module lib\nimport dep\nfn run() { write(dep.Item{}) }'
+	files := {
+		'/app/v.mod':             'Module {}'
+		'/app/root_test.v':       'module app'
+		'/app/lib/api.v':         api
+		'/app/lib/api_test.v':    test
+		'/app/lib/run_windows.v': caller
+		'/app/dep/item.v':        'module dep\npub struct Item {}'
+		'/app/dep/item_test.v':   'module dep'
+		'/app/dep/item_arm64.v':  'module dep'
+	}
+	uri := 'file:///app/lib/api.v'
+	fixture := RenameFixture.new(files, uri)!
+	mut fs := fixture.fs
+	fs.failures['/app/root_test.v'] = true
+	fs.failures['/app/dep/item_test.v'] = true
+	fs.failures['/app/dep/item_arm64.v'] = true
+	point := Position{2, 4}
+	expected := [
+		uri,
+		'file:///app/lib/api_test.v',
+		'file:///app/lib/run_windows.v',
+	]
+	assert fixture.edits(point, 'save')! == expected
+	fs.failures['/app/dep/item.v'] = true
+	if _ := fixture.edits(point, 'save') {
+		assert false
+	}
+}
+
+fn test_unwatched_rename_sees_new_directories_and_imports() {
+	files := {
+		'/app/v.mod':      'Module {}'
+		'/app/lib/api.v':  'module lib\npub fn read() {}'
+		'/app/peer/use.v': 'module peer'
+	}
+	uri := 'file:///app/lib/api.v'
+	fixture := RenameFixture.new(files, uri, '/app')!
+	point := Position{1, 7}
+	assert fixture.edits(point, 'load')! == [uri]
+	mut fs := fixture.fs
+	header := 'module other\nimport lib\n'
+	caller := header + 'fn use() { lib.read() }'
+	test := header + 'fn test_use() { lib.read() }'
+	fs.directories['/app'] << 'other'
+	fs.directories['/app/other'] = ['use_windows.v', 'io_windows_test.v']
+	fs.contents['/app/other/use_windows.v'] = caller
+	fs.contents['/app/other/io_windows_test.v'] = test
+	fs.contents['/app/peer/use.v'] = 'import lib\nfn use() { lib.read() }'
+	expected := [
+		uri,
+		'file:///app/other/io_windows_test.v',
+		'file:///app/other/use_windows.v',
+		'file:///app/peer/use.v',
+	]
+	assert fixture.edits(point, 'load')! == expected
+	fs.failures['/app/other'] = true
+	if _ := fixture.edits(point, 'load') {
+		assert false
+	}
 }

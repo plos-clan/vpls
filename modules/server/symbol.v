@@ -4,7 +4,7 @@ import strings
 import modules.vfs { FileId, SourceFiles, UriFilter }
 import modules.lexer { Pattern }
 import modules.ast { ImportSummary }
-import modules.project { CapturedFile, Discovery }
+import modules.project { CapturedFile, FileBatch }
 import modules.analysis { OutlineScanner, OutlineSource, Symbol }
 import modules.task { Control }
 import modules.lsp {
@@ -218,25 +218,20 @@ fn (i &SymbolIndexer) open(id FileId) !IndexedSymbols {
 }
 
 fn (i &SymbolIndexer) prepare() ! {
-	read := i.read
-	mut cache := read.graph
+	mut cache := i.read.graph
 	if cache.warmed { return }
-	mut d := read.documents
-	provider := d.workspace_source
-	if provider !is Discovery { return }
-	source := provider as Discovery
-	if source.fs !is project.Disk { return }
+	mut d := i.read.documents
 	mut catalog := &d.symbols
 	if catalog.options.is_empty() { return }
 	if catalog.bytes >= catalog.budget { return }
-	mut files := project.DiskFiles{}
+	mut files := []string{}
 	for slot, uri in cache.local {
 		d.files.poll(slot)!
 		if uri in catalog.entries { continue }
 		if d.store.find(uri, .loaded) == none { files << uri }
 	}
-	d.files.poll(0)!
-	batches := files.collect[CachedSymbols, &SymbolIndexer](i)!
+	pending := FileBatch{files, d.workspace_source.workers}
+	batches := pending.collect[CachedSymbols, &SymbolIndexer](i)!
 	for batch in batches {
 		for entry in batch { catalog.include(entry) }
 	}
@@ -244,21 +239,18 @@ fn (i &SymbolIndexer) prepare() ! {
 	cache.warmed = true
 }
 
-fn (i &SymbolIndexer) read_batch(uris []string) ![]CachedSymbols {
+fn (i &SymbolIndexer) read_batch(batch FileBatch) ![]CachedSymbols {
 	read := i.read
 	d := read.documents
 	available := d.symbols.budget - d.symbols.bytes
-	budget := available / uint(project.disk_workers)
+	budget := available / uint(batch.workers)
 	scanner := OutlineScanner{ Control: d.files.Control }
 	mut reader := SymbolIndexer{scanner, read}
-	mut files := []CachedSymbols{cap: uris.len / project.disk_workers + 1}
+	mut files := []CachedSymbols{cap: batch.uris.len}
 	mut bytes := uint(0)
-	for slot := 0; slot < uris.len; slot += project.disk_workers {
-		if reader.checkpoint(0) { break }
-		uri := uris[slot]
-		content := d.workspace_source.read(uri) or { continue }
-		snapshot := text.Snapshot.new(content) or { continue }
-		file := OutlineSource{ uri: uri, text: snapshot }
+	for uri in batch.uris {
+		reader.poll(0)!
+		file := reader.input(uri, none) or { continue }
 		entry := reader.index(file) or { break }
 		bytes += entry.cost
 		if bytes > budget { break }

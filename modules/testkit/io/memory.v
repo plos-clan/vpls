@@ -1,7 +1,8 @@
 module io
 
+import modules.vfs { Path }
 import os
-import modules.project { BuildConfig, DirectoryListing, EntryKind, LocalPath }
+import modules.project { BuildConfig, DirectoryListing, EntryKind }
 
 pub struct Memory {
 pub mut:
@@ -18,18 +19,18 @@ pub fn Memory.from_files(contents map[string]string) &Memory {
 }
 
 fn (mut m Memory) index_file(path string) {
-	mut child := path
+	mut child := Path(path)
 	for {
-		parent := os.dir(child)
-		if parent == child { return }
+		parent := child.dir()
+		if parent == '' { return }
 		known := parent in m.directories
-		m.directories[parent] << os.file_name(child)
+		m.directories[parent] << child.name()
 		if known { return }
 		child = parent
 	}
 }
 
-pub fn (m &Memory) canonical(path string) !string {
+pub fn (m &Memory) canonical(path Path) !Path {
 	if target := m.aliases[path] {
 		return target
 	}
@@ -39,7 +40,7 @@ pub fn (m &Memory) canonical(path string) !string {
 	return error_with_code('missing path: ${path}', os.error_code_noent)
 }
 
-pub fn (m &Memory) entries(directory string) ![]string {
+pub fn (m &Memory) entries(directory Path) ![]string {
 	if directory in m.failures {
 		return error('unreadable directory: ${directory}')
 	}
@@ -49,7 +50,7 @@ pub fn (m &Memory) entries(directory string) ![]string {
 	return names.clone()
 }
 
-pub fn (m &Memory) kind(path string) !EntryKind {
+pub fn (m &Memory) kind(path Path) !EntryKind {
 	target := m.aliases[path] or { path }
 	mut kind := match true {
 		target in m.directories { EntryKind.directory }
@@ -61,7 +62,7 @@ pub fn (m &Memory) kind(path string) !EntryKind {
 	return kind
 }
 
-pub fn (m &Memory) read(path string) !string {
+pub fn (m &Memory) read(path Path) !string {
 	if path in m.failures {
 		return error('unreadable file: ${path}')
 	}
@@ -75,5 +76,5 @@ pub fn Memory.selected(config &BuildConfig, names []string) ![]string {
 	fs := Memory{ directories: directories }
 	listing := DirectoryListing.read(fs, '/src')!
 	files := listing.sources(config)!
-	return files.map(LocalPath.from_uri(it)!.all_after_last('/'))
+	return files.map(Path.from_uri(it)!.name())
 }

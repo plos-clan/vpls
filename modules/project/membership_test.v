@@ -20,13 +20,14 @@ fn test_membership_groups_share_inputs_without_overwriting_first_ownership() {
 	assert graph.membership(one.files[0]).context()? == 0
 	assert graph.membership(two.files[0]).context()? == 1
 	assert graph.builds(lib.files[0], none)! == groups
-	assert graph.import_uri(lib.files[0], 'main') == none
+	assert graph.module_for(lib.files[0]) == none
 	assert graph.links.by_context.len == 0
 	uri := one.files[0]
-	assert graph.import_uri(uri, 'lib')? == lib.files[0]
+	owner := graph.module_for(uri)?
+	assert owner.import_uri('lib')? == lib.files[0]
 	assert graph.links.by_context.len == 1
 	links := graph.imports(0)!
-	assert graph.dependencies(uri)? == groups[0]
+	assert owner.select(Reachability.dependencies)! == groups[0]
 	assert voidptr(graph.imports(0)!) == voidptr(links)
 	assert workspace.graph().links.by_context.len == 0
 	membership := Membership.load(mut store, workspace)!

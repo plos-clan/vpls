@@ -1,115 +1,94 @@
 module project
 
-import modules.testkit.io { Memory }
+import modules.testkit.io { Memory, TempDir }
+import os
+import v.pref { get_v_files_from_dir_for_target }
 
-fn test_source_selection_separates_platform_architecture_and_backend() {
-	files := [
+fn test_source_selection_matches_the_compiler() {
+	dir := TempDir.create('selection')!
+	defer { dir.remove() }
+	names := [
 		'common.v',
-		'os_linux.c.v',
-		'os_windows.v',
-		'os_nix.v',
-		'cpu.amd64.v',
-		'cpu_arm64.v',
-		'cpu.rv64.v',
-		'foreign.js.v',
-		'foreign.c.v',
-		'foreign.native.v',
-		'foreign.wasm.v',
 		'common_test.v',
 		'ignored.vsh',
 		'ignored.v.tmp',
-	]
-	linux_config := BuildConfig.from_platform('linux', 'amd64')!
-	expected_linux := [
-		'common.v',
-		'cpu.amd64.v',
-		'foreign.c.v',
+		'backend.c.v',
+		'backend.js.v',
+		'backend.native.v',
+		'backend.wasm.v',
+		'api_linux._windows.v',
+		'api_windows._linux.v',
+		'api_plan9.v',
 		'os_linux.c.v',
-		'os_nix.v',
-	]
-	assert Memory.selected(linux_config, files)! == expected_linux
-	windows := BuildConfig.from_platform('windows', 'arm64')!
-	expected_windows := [
-		'common.v',
-		'cpu_arm64.v',
-		'foreign.c.v',
 		'os_windows.v',
-	]
-	assert Memory.selected(windows, files)! == expected_windows
-	assert files[1] == 'os_linux.c.v'
-	compound := ['api_linux._windows.v', 'api_windows._linux.v']
-	assert Memory.selected(linux_config, compound)!.len == 0
-	assert Memory.selected(windows, compound)!.len == 0
-	mut mutable := ['selected.v']
-	selected := Memory.selected(linux_config, mutable)!
-	mutable[0] = 'changed.v'
-	mutable.clear()
-	assert selected == ['selected.v']
-}
-
-fn test_default_sources_depend_on_available_compatible_siblings() {
-	files := [
-		'a_default.v',
-		'a_linux.c.v',
-		'b_default.c.v',
-		'b_windows.v',
-		'c_default.v',
-		'c_linux.js.v',
-		'd_default.v',
-		'd_d_linux.v',
+		'os_default.c.v',
+		'os_darwin.v',
+		'os_android.v',
+		'os_termux.v',
+		'os_ios.v',
+		'family_default.v',
+		'family_bsd.c.v',
+		'unix_default.c.v',
+		'unix_nix.v',
+		'alias_default.v',
+		'alias_win32.v',
+		'alias_mac.c.v',
+		'alias_emscripten.v',
+		'cross_default.v',
+		'cross_android_outside_termux.v',
+		'wasm_default.v',
+		'wasm_wasm32_emscripten.v',
+		'cpu_default.v',
+		'cpu_arm64.v',
+		'cpu.aarch64.v',
+		'cpu.amd64.v',
+		'cpu.x86_64.v',
+		'cpu.armv7l.v',
+		'cpu.powerpc.v',
+		'cpu.ppc.v',
+		'cpu.rv32.v',
+		'cpu.rv64.v',
+		'feature_default.v',
+		'feature_d_linux.v',
+		'feature_d_windows.v',
+		'feature_notd_windows.v',
+		'js_default.v',
+		'js_linux.js.v',
 		'name_default.part_default.v',
 		'name_default.part_linux.v',
 	]
+	for name in names { os.write_file(os.join_path(dir, name), '')! }
+	targets := [
+		BuildConfig.from_platform('linux', 'amd64')!,
+		BuildConfig.from_platform('linux', 'arm64')!,
+		BuildConfig.from_platform('windows', 'amd64')!,
+		BuildConfig.from_platform('windows', 'arm64')!,
+		BuildConfig.from_platform('macos', 'amd64')!,
+		BuildConfig.from_platform('macos', 'arm64')!,
+		BuildConfig.from_platform('freebsd', 'amd64')!,
+		BuildConfig.from_platform('ios', 'arm64')!,
+		BuildConfig.from_platform('termux', 'arm64')!,
+		BuildConfig.from_platform('android', 'arm64')!,
+		BuildConfig.from_platform('wasm32_emscripten', 'wasm32')!,
+		BuildConfig.from_platform('plan9', 'arm32')!,
+	]
+	for config in targets {
+		files := get_v_files_from_dir_for_target(dir, [], config.target)
+		mut expected := files.map(os.file_name(it))
+		expected.sort()
+		actual := Memory.selected(config, names)!
+		assert actual == expected, config.target.str()
+	}
+	assert names[0] == 'common.v'
+}
+
+fn test_selection_owns_its_results() {
 	config := BuildConfig.from_platform('linux', 'amd64')!
-	expected := [
-		'a_linux.c.v',
-		'b_default.c.v',
-		'c_default.v',
-		'd_default.v',
-		'name_default.part_linux.v',
-	]
-	assert Memory.selected(config, files)! == expected
-	assert Memory.selected(config, ['a_default.v'])! == ['a_default.v']
-}
-
-fn test_source_selection_excludes_unconfigured_features_and_test_inputs() {
-	config := BuildConfig.from_platform('linux', 'amd64')!
-	files := ['a_d_windows.v', 'b_notd_windows.v', 'c_test.v', 'd.js.v']
-	assert Memory.selected(config, files)! == ['b_notd_windows.v']
-}
-
-fn test_platform_families_and_architecture_aliases() {
-	files := [
-		'os_android.v',
-		'os_android_outside_termux.v',
-		'os_termux.v',
-		'os_bsd.v',
-		'os_darwin.v',
-		'os_ios.v',
-		'cpu.aarch64.v',
-		'cpu.x86_64.v',
-	]
-	termux := BuildConfig.from_platform('termux', 'arm64')!
-	expected_termux := ['cpu.aarch64.v', 'os_android.v', 'os_termux.v']
-	assert Memory.selected(termux, files)! == expected_termux
-	android := BuildConfig.from_platform('android', 'arm64')!
-	expected_android := [
-		'cpu.aarch64.v',
-		'os_android.v',
-		'os_android_outside_termux.v',
-	]
-	assert Memory.selected(android, files)! == expected_android
-	macos := BuildConfig.from_platform('macos', 'amd64')!
-	expected_macos := ['cpu.x86_64.v', 'os_bsd.v', 'os_darwin.v']
-	assert Memory.selected(macos, files)! == expected_macos
-	ios := BuildConfig.from_platform('ios', 'arm64')!
-	assert Memory.selected(ios, files)! == ['cpu.aarch64.v', 'os_ios.v']
-}
-
-fn test_backend_fallbacks_and_architecture_aliases_do_not_overlap() {
-	config := BuildConfig.from_platform('plan9', 'arm32')!
-	files := ['api_plan9.v', 'cpu.armv7l.v', 'cpu.powerpc.v', 'cpu.rv32.v']
-	assert Memory.selected(config, files)! == ['api_plan9.v', 'cpu.armv7l.v']
+	mut names := ['a_default.v']
+	selected := Memory.selected(config, names)!
+	names[0] = 'changed.v'
+	names.clear()
+	assert selected == ['a_default.v']
 }
 
 fn test_platform_configuration_validates_both_aliases() {
@@ -120,8 +99,9 @@ fn test_platform_configuration_validates_both_aliases() {
 		config := BuildConfig.from_platform('linux', machine)!
 		assert Memory.selected(config, names)! == expected
 	}
-	if _ := BuildConfig.from_platform('unknown', 'amd64') {
-		assert false
+	for system in ['unknown', 'nix', 'bsd'] {
+		_ := BuildConfig.from_platform(system, 'amd64') or { continue }
+		assert false, system
 	}
 	if _ := BuildConfig.from_platform('linux', 'unknown') {
 		assert false
@@ -164,4 +144,30 @@ fn test_runnables_follow_the_workspace_filesystem_and_target() {
 		_ := source.run_file(uri) or { continue }
 		assert false, uri
 	}
+}
+
+fn test_file_target_combines_constraints_and_preserves_compatible_hosts() {
+	host := BuildConfig.from_platform('windows', 'amd64')!
+	linux := BuildConfig.from_platform('linux', 'amd64')!
+	arm := BuildConfig.from_platform('linux', 'arm64')!
+	mac := BuildConfig.from_platform('macos', 'arm64')!
+	bsd := BuildConfig.from_platform('freebsd', 'amd64')!
+	wasm := BuildConfig.from_platform('emscripten', 'wasm32')!
+	expected := {
+		'io_wasm32_emscripten.v': wasm
+		'io_nix.c.v':             linux
+		'io_bsd.v':               bsd
+		'io_linux.arm64.c.v':     arm
+		'io_linux_arm64.v':       arm
+		'io.aarch64._linux.v':    arm
+		'io_darwin_arm64.c.v':    mac
+		'io_nix._linux_test.v':   linux
+		'io_linux._windows.v':    host
+		'io_notd_linux.v':        host
+	}
+	for file, target in expected {
+		assert host.for_file(file) == target, file
+	}
+	assert mac.for_file('io_bsd.c.v') == mac
+	assert mac.for_file('io_nix.c.v') == mac
 }

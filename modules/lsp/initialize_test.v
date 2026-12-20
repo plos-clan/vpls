@@ -71,7 +71,8 @@ fn test_file_operations_register_only_the_requested_methods() {
 	sources := FilePattern{'**/*.v', 'file'}
 	folders := FilePattern{'**', 'folder'}
 	all := FilePattern{'**', none}
-	documents := FilePattern{'**/{*.v,*.vv,*.vsh,v.mod,.v.mod.stop}', none}
+	pattern := '**/{*.v,*.vv,*.vsh,v.mod,.v.mod.stop,.gitignore}'
+	documents := FilePattern{pattern, none}
 	changes := [documents, folders]
 	cases := {
 		'didCreate':  changes

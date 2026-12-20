@@ -3,30 +3,27 @@ module transport
 import io { Reader, Writer }
 import strings
 
-pub interface Interruptible {
+interface Interruptible {
 mut:
-	stop()
+	stop() !
 }
 
+@[noinit]
 pub struct Limits {
-pub:
 	header_bytes  int = 8192
 	content_bytes int = 64 * 1024 * 1024
 	buffer_bytes  int = 8192
 }
 
-pub struct Config {
-pub:
-	input        Reader @[required]
-	output       Writer @[required]
-	limits       Limits
-	interruption ?Interruptible
+pub fn Limits.new(header int, content int, buffer int) !Limits {
+	if header < 4 || content < 0 { return error('invalid frame limits') }
+	if buffer <= 0 { return error('buffer size must be positive') }
+	return Limits{header, content, buffer}
 }
 
 @[heap; noinit]
 pub struct Stream {
-	limits       Limits
-	interruption ?Interruptible
+	limits Limits
 mut:
 	input  Reader
 	output Writer
@@ -36,20 +33,13 @@ mut:
 	end    int
 }
 
-pub fn Stream.new(config Config) !&Stream {
-	limits := config.limits
-	if limits.header_bytes < 4 || limits.content_bytes < 0 {
-		return error('invalid frame limits')
-	}
-	if limits.buffer_bytes <= 0 {
-		return error('buffer size must be positive')
-	}
+pub fn Stream.new(input Reader, output Writer, custom ?Limits) &Stream {
+	limits := custom or { Limits{} }
 	return &Stream{
-		input:        config.input
-		output:       config.output
-		limits:       limits
-		interruption: config.interruption
-		buffer:       []u8{len: limits.buffer_bytes}
+		input:  input
+		output: output
+		limits: limits
+		buffer: []u8{len: limits.buffer_bytes}
 	}
 }
 
@@ -151,7 +141,6 @@ fn (mut s Stream) write_all[T](data T) ! {
 	}
 }
 
-pub fn (mut s Stream) stop() {
-	mut input := s.interruption or { return }
-	input.stop()
+pub fn (mut s Stream) stop() ! {
+	if mut s.input is Interruptible { s.input.stop()! }
 }

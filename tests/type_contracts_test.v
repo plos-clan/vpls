@@ -237,5 +237,5 @@ fn test_type_binding_targets_and_reference_handles_are_not_interchangeable() {
 		Contract{parameter_alias, 'clone()'},
 		Contract{type_alias, 'clone()'},
 	]
-	check_contracts(header, cases, ['-cc', 'clang', '-gc', 'none'])!
+	check_contracts(header, cases, ['-gc', 'none'])!
 }

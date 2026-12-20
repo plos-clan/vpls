@@ -169,9 +169,9 @@ fn test_line_layout_changes_preserve_cold_index_equivalence() {
 fn verify_line_layout_replacements(original &Snapshot, forms []string) ! {
 	buffer := EditBuffer(original)
 	for form in forms {
-		text := 'prefix' + form + 'suffix\n'
-		mut current := buffer.apply([Edit{ text: text }], .utf16)!
-		cold := Snapshot.new(text)!
+		content := 'prefix' + form + 'suffix\n'
+		mut current := buffer.apply([Edit{ text: content }], .utf16)!
+		cold := Snapshot.new(content)!
 		assert TextModel.lines(current.snapshot())! == cold.suffix
 	}
 }

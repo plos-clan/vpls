@@ -132,8 +132,10 @@ pub fn (mut d Projects) needs_discovery(input FileId) !bool {
 	d.scope = scope
 	if scope.structure != d.structure { return true }
 	file := scope.file or { return true }
-	if file != input && !d.files.store.is_open(file) { return true }
 	store := d.files.store
+	if file != input && (scope.focus != '' || !store.is_open(file)) {
+		return true
+	}
 	changes := store.changes(scope.verified_at)
 	if scope.verified_at == changes.revision { return false }
 	owner := scope.owners[input] or { return true }

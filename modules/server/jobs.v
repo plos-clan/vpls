@@ -80,14 +80,11 @@ fn (mut r Mailbox) close_requests() {
 
 fn (mut m Mailbox) read[T](codec Codec, input T) {
 	mut connection := input
-	m.receive(codec, mut connection) or {
-		m.put(InputFailure{err, true}, 0)
-	}
-}
-
-fn (mut m Mailbox) receive[T](codec Codec, mut connection T) ! {
 	for {
-		body := connection.receive()!
+		body := connection.receive() or {
+			m.put(InputFailure{err, true}, 0)
+			return
+		}
 		if !m.enqueue(codec, body) { return }
 	}
 }
@@ -133,8 +130,8 @@ fn (mut m Mailbox) put(input Incoming, bytes int) bool {
 	}
 	wake := m.pending.items.len == 0
 	defer {
-		m.mutex.unlock()
 		if wake { m.ready.post() }
+		m.mutex.unlock()
 	}
 	if bytes > m.limit - m.bytes {
 		failure := error('pending messages exceed byte budget')

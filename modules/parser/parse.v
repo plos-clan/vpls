@@ -5,7 +5,7 @@ import modules.task { Control }
 import modules.lexer { Lexed, TokenBuffer, Kind }
 import modules.syntax { Element, Tree }
 
-pub enum EntryPoint as u8 {
+pub enum EntryPoint {
 	file
 	declarations
 	expression
