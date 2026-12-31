@@ -18,6 +18,7 @@ fn test_call_cursor_tracks_only_direct_argument_separators() {
 		'outer(a: 1, b: 2, 3,| 4)':   'outer:2'
 		'outer(1\na: 2\nb:| 3)':      'outer:1'
 		'api.outer[int](1,| 2)':      'outer:1'
+		'callbacks[0](|)':            'callbacks:0'
 		'(outer)(|)':                 'outer:0'
 		'outer(fn () { inner(|) })':  'inner:0'
 		'outer(fn () {}|, 2)':        'outer:0'
@@ -36,7 +37,7 @@ fn test_call_cursor_tracks_only_direct_argument_separators() {
 			assert expected == '', marked
 			continue
 		}
-		name := call.name()?.text()
+		name := call.callee.name()?.text()
 		assert '${name}:${call.argument}' == expected, marked
 	}
 }
@@ -45,13 +46,13 @@ fn test_call_cursor_is_iterative_and_keeps_unknown_callees_distinct() {
 	content := 'f('.repeat(10000) + '0' + ')'.repeat(10000)
 	parsed := EntryPoint.expression.source(content)!
 	call := Call.at(parsed.tree.root(), 20000)?
-	assert call.name()?.text() == 'f'
+	assert call.callee.name()?.text() == 'f'
 	assert call.argument == 0
 	assert Call.at(parsed.tree.root(), -1) == none
 	assert Call.at(parsed.tree.root(), content.len + 1) == none
-	for source in ['make()(', 'callbacks[0](', 'fn () {}('] {
+	for source in ['make()(', 'fn () {}('] {
 		file := EntryPoint.expression.source(source)!
 		found := Call.at(file.tree.root(), source.len)?
-		assert found.name() == none || source.starts_with('callbacks')
+		assert found.callee.name() == none
 	}
 }

@@ -52,7 +52,7 @@ pub fn (c TokenCursor) prefix() string {
 pub fn (c TokenCursor) fields(node Element,
 	control Control) ?FieldSlot {
 	if call := Call.inside(node, c.offset) {
-		name := call.name()?
+		name := call.callee.name()?
 		arg := c.argument_key(call)?
 		used := c.labels(call.arguments, control)?
 		return FieldSlot{name.start, used, arg}

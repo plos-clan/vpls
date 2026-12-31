@@ -117,17 +117,24 @@ pub fn (d DirectoryListing) sources(config BuildConfig) ![]string {
 	return scan.result.select(config)
 }
 
-fn (dir DirectoryListing) tests(config ?BuildConfig) !SourceList {
+fn (dir DirectoryListing) tests(config ?BuildConfig,
+	policy Completeness) !SourceList {
 	mut tests := SourceList{}
 	for name in dir.entries {
 		if !name.contains('_test.') { continue }
 		file := SourceFile.parse(name) or { continue }
 		if config != none && !file.matches(config) { continue }
-		entry := dir.entry(name)!
-		if !entry.kind.has(.file) { continue }
-		tests << SourceEntry{file, entry.resolve(dir.fs)!.uri()!}
+		tests.add_test(dir, file) or { policy.recover(err)! }
 	}
 	return tests
+}
+
+fn (mut tests SourceList) add_test(dir DirectoryListing,
+	file SourceFile) ! {
+	entry := dir.entry(file.name)!
+	if !entry.kind.has(.file) { return }
+	path := entry.resolve(dir.fs)!
+	tests << SourceEntry{file, path.uri()!}
 }
 
 enum DirectoryFilter {

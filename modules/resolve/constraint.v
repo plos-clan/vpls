@@ -22,14 +22,9 @@ struct Requirement {
 	kind DeclarationKind
 }
 
-fn (r &Requirement) resolve(root int, args ?&Substitution) ?Definition {
+fn (r &Requirement) bind(root MemberBase) ?BoundDefinition {
 	world := r.world
-	query := MemberQuery{
-		kind:      r.kind
-		access:    .contract
-		name:      r.name
-		arguments: args
-	}
+	query := MemberQuery{ kind: r.kind, access: .contract, name: r.name }
 	member := query.search(world, root, .promoted).member?
 	found := world.type_scope(member.id.owner, member.arguments, .template)?
 	if r.kind == .field {
@@ -37,10 +32,10 @@ fn (r &Requirement) resolve(root int, args ?&Substitution) ?Definition {
 		if mutable && !member.modifiers.has(.mutable) { return none }
 	} else {
 		r.check_method(found)?
-		if r.context.item().returns != .typed { return member.Definition }
+		if r.context.item().returns != .typed { return member }
 	}
 	r.check_result(found)?
-	return member.Definition
+	return member
 }
 
 fn (spec &Requirement) check_method(found TypeEnvironment) ? {
@@ -66,19 +61,19 @@ fn (spec &Requirement) check_result(found TypeEnvironment) ? {
 		return spec.check_hint(hint, found, right.typ[TypeHint]())
 	}
 	actual := right.typ[ResultTypes]()?
-	want := CallResults{spec.TypeEnvironment, parts, parts.layer}
-	got := CallResults{found, actual, actual.layer}
-	if !want.same(got) { return none }
+	want := CallResults{spec.TypeInstance, parts, parts.layer}
+	got := CallResults{found.TypeInstance, actual, actual.layer}
+	if !want.same(got, spec.world) { return none }
 }
 
-type ContractSelection = hir.ItemId | hir.SymbolId
+struct ContractMatch {
+	target ?SymbolId
+mut:
+	found ?ItemId
+}
 
-fn (s ContractSelection) matches(member &Requirement,
-	found Definition) bool {
-	if s is SymbolId { return found.id == s }
-	if !found.modifiers.has(.method) { return false }
-	context := member.context
-	return context.index.id(context.slot) == s as ItemId
+fn (mut s ContractMatch) record(_ &Requirement, member BoundDefinition) {
+	if s.target == ?SymbolId(member.id) { s.found = member.id.owner }
 }
 
 fn (w &World) contract(owner ItemId, args ?&Substitution) ?InterfaceContract {
@@ -86,11 +81,10 @@ fn (w &World) contract(owner ItemId, args ?&Substitution) ?InterfaceContract {
 	root := w.member_scope(owner)?
 	mut contract := InterfaceContract{ world: w }
 	contract.include(e)?
-	mut members := w.facts.members
-	inherited := members.promoted(root, .methods, w.control)?
-	for slot in inherited {
-		parent := members.scopes[slot].owner
-		env := w.type_scope(parent, none, .template)?
+	base := MemberBase{root, args}
+	for parent in w.promoted(base, .methods)? {
+		owner_id := w.facts.members.scopes[parent.slot].owner
+		env := w.type_scope(owner_id, parent.arguments, .template)?
 		contract.include(env)?
 	}
 	return contract
@@ -127,35 +121,38 @@ fn (mut c InterfaceContract) require(env TypeEnvironment) ? {
 }
 
 fn (c &InterfaceContract) implementation(actual ValueType,
-	selection ?ContractSelection) ?ItemId {
+	selection ?SymbolId) ?ItemId {
+	mut query := ContractMatch{ target: selection }
+	owner := c.verify(actual, mut query)?
+	return if selection == none { owner } else { query.found }
+}
+
+fn (c &InterfaceContract) verify[T](actual ValueType, mut out T) ?ItemId {
 	if actual.shape.dereferenced().head() != .nominal { return none }
 	owner := actual.nominal()?.owner
-	if c.members.len == 0 && selection == none { return owner }
-	root := c.world.member_scope(owner)?
-	mut selected := ?ItemId(none)
+	if c.members.len == 0 { return owner }
+	root := MemberBase{c.world.member_scope(owner)?, actual.arguments}
 	for slot in 0 .. c.members.len {
 		if c.world.control.checkpoint(slot) { return none }
-		member := &c.members[slot]
-		found := member.resolve(root, actual.arguments)?
-		target := selection or { continue }
-		if target.matches(member, found) { selected = found.id.owner }
+		req := &c.members[slot]
+		member := req.bind(root)?
+		method := member.modifiers.has(.method)
+		if req.kind == .method && !method { continue }
+		out.record(req, member)
 	}
-	if selection != none { return selected }
 	return owner
 }
 
-fn (c &InterfaceContract) implementations(method ?ItemId,
-	excluding []InterfaceContract) ![]ItemId {
+fn (c &InterfaceContract) direct(children []InterfaceContract) ![]ItemId {
 	types := TypeCatalog.load(c.world)!
 	control := c.world.control
-	mut selection := ?ContractSelection(none)
-	if id := method { selection = ContractSelection(id) }
 	mut ids := []ItemId{}
-	for slot in types.candidates(c) {
+	for slot in types.candidates(c).slots {
 		control.poll(0)!
-		value := types.concrete[slot].value()
-		matched := c.implementation(value, selection) or { continue }
-		if excluding.any(it.implementation(value, none) != none) { continue }
+		value := types.concrete[slot]
+		matched := c.implementation(value, none) or { continue }
+		inherited := children.any(it.implementation(value, none) != none)
+		if inherited { continue }
 		ids << matched
 	}
 	sort_unique(mut ids)
@@ -169,7 +166,7 @@ struct TypePair {
 	right ValueType
 }
 
-fn (p &TypePair) check_bound() ? {
+fn (p &TypePair) check_bound(proofs ?&BoundProofs) ? {
 	world := p.world
 	expected, actual := p.left, p.right
 	if actual.same(expected) { return }
@@ -186,9 +183,7 @@ fn (p &TypePair) check_bound() ? {
 	args := expected.arguments
 	if head.kind == .interface_type {
 		contract := world.contract(head.owner, args)?
-		if contract.members.len == 0 { return }
-		contract.implementation(witness, none)?
-		return
+		return contract.check(p, witness, proofs)
 	}
 	if parameter is SymbolId { return none }
 	if head.kind == .aggregate {
@@ -206,6 +201,18 @@ fn (p &TypePair) check_bound() ? {
 	return none
 }
 
+fn (c &InterfaceContract) check(pair &TypePair, witness ValueType,
+	proofs ?&BoundProofs) ? {
+	spec := pair.left
+	value := pair.right
+	concrete := if proofs != none { c.world.concrete(value) } else { none }
+	if actual := concrete {
+		if mut out := proofs { out.uses << c.prove(spec, actual)? }
+		return
+	}
+	if c.members.len > 0 { c.implementation(witness, none)? }
+}
+
 fn (p &TypePair) embedding() Compatibility {
 	world := p.world
 	base := p.left.nominal() or { return .unknown }
@@ -214,10 +221,10 @@ fn (p &TypePair) embedding() Compatibility {
 		return .mismatch
 	}
 	root := world.member_scope(head.owner) or { return .unknown }
-	mut members := world.facts.members
-	inherited := members.promoted(root, .fields, world.control)
-	slots := inherited or { return .unknown }
-	found := slots.any(members.scopes[it].Nominal == base)
+	receiver := MemberBase{root, p.right.arguments}
+	slots := world.promoted(receiver, .fields) or { return .unknown }
+	members := world.facts.members
+	found := slots.any(members.scopes[it.slot].Nominal == base)
 	return if found { .compatible } else { .mismatch }
 }
 

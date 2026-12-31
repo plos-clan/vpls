@@ -228,7 +228,9 @@ fn (i &SymbolIndexer) prepare() ! {
 	for slot, uri in cache.local {
 		d.files.poll(slot)!
 		if uri in catalog.entries { continue }
-		if d.store.find(uri, .loaded) == none { files << uri }
+		if d.store.find(uri, .loaded) != none { continue }
+		if files.len == 0 { d.indexing.stage('Indexing symbols')! }
+		files << uri
 	}
 	pending := FileBatch{files, d.workspace_source.workers}
 	batches := pending.collect[CachedSymbols, &SymbolIndexer](i)!

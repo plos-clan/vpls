@@ -6,11 +6,18 @@ import modules.text { Position, Range }
 
 pub const resolve_runnable = 'vpls.resolveRunnable'
 
+pub struct LensParams[R] {
+	DocumentParams
+pub:
+	ranges ?[]R @[json: 'resolveRanges']
+}
+
 pub struct LensSettings {
 pub:
-	implementations bool = true
-	references      bool = true
-	reference_kinds ?[]DeclarationKind @[json: 'referenceKinds']
+	implementations      bool = true
+	references           bool = true
+	show_zero_references bool               @[json: 'showZeroReferences']
+	reference_kinds      ?[]DeclarationKind @[json: 'referenceKinds']
 }
 
 pub struct LensOptions {
@@ -39,6 +46,7 @@ pub fn (o LensOptions) provider() ?ResolveProvider {
 
 pub enum LensKind {
 	implementation
+	contract
 	reference
 }
 
@@ -98,15 +106,28 @@ pub:
 
 pub struct LensLocations {
 pub:
-	uri       string
-	position  Position
-	locations []Location
+	uri        string
+	position   Position
+	locations  []Location
+	interfaces ?[]string
 }
 
-pub fn (targets LensLocations) lens(command string, kind LensKind,
-	range Range) CodeLens[LensLocations] {
+pub fn (targets LensLocations) lens(at Range, kind LensKind,
+	options LensOptions) ?CodeLens[LensLocations] {
+	title := targets.title(kind, options.display)?
+	return CodeLens.new(at, title, options.locations, targets)
+}
+
+fn (targets LensLocations) title(kind LensKind,
+	settings LensSettings) ?string {
 	count := targets.locations.len
+	show_zero := kind == .reference && settings.show_zero_references
+	if count == 0 && !show_zero { return none }
+	if names := targets.interfaces {
+		pair := count == 2 && names[0] != names[1]
+		if count == 1 || pair { return 'implements ' + names.join(', ') }
+		return 'implements ${count} interfaces'
+	}
 	suffix := if count == 1 { '' } else { 's' }
-	title := '${count} ${kind}${suffix}'
-	return CodeLens.new(range, title, command, targets)
+	return '${count} ${kind}${suffix}'
 }

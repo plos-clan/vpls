@@ -116,10 +116,14 @@ fn (expr Expression) postfix(mut state Parser, left Completed) Dispatch {
 	if kind == .bang && left.kind == .array_literal {
 		return state.complete(marker, .fixed_array_literal)
 	}
+	if kind in [.left_bracket, .gated_left_bracket] {
+		mut index := syntax.Kind.index_expression
+		if expr.rules.has(.pattern) { index = .bracket_application }
+		return state.index_start(Node{marker, index})
+	}
 	return match kind {
 		.dot { state.member(marker) }
 		.left_paren { Sequence{ marker: marker, kind: .call_expression } }
-		.left_bracket, .gated_left_bracket { state.index_start(marker) }
 		.kw_or { state.wrap(Node{marker, .or_expression}, statement_block) }
 		else { state.complete(marker, .postfix_expression) }
 	}

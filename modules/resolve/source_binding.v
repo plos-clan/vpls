@@ -15,7 +15,8 @@ import modules.hir {
 	DefinitionTarget,
 	SymbolReference,
 }
-import modules.sequence { deduplicate, partition_point }
+import modules.sequence { sort_unique, deduplicate, partition_point }
+import modules.vfs { FileId }
 
 @[noinit]
 pub struct TypeContext {
@@ -76,16 +77,32 @@ fn (c TypeContext) receiver_parameter(name string) bool {
 	return receiver.arguments.terms.any(it.qualifier == '' && it.name == name)
 }
 
+fn (c TypeContext) receiver_symbol(name string, file FileScope) ?SymbolId {
+	if name.len != 1 || !name[0].is_capital() { return none }
+	receiver := c.item().method?.receiver
+	terms := receiver.arguments.terms
+	for i in 0 .. receiver.arguments.arity {
+		term := terms[i]
+		if term.name != name || term.qualifier != '' { continue }
+		typ := file.type_name(c, receiver.TypeName)
+		if typ !is Definition { return none }
+		id := typ.id.owner
+		return file.world.scope(id.file)?.index.parameter(id, i)
+	}
+	return none
+}
+
 fn (context TypeContext) target(world &World,
-	spelling string) ?DefinitionTarget {
-	binding := context.binding(world, spelling)?
+	site hir.HeaderSite) ?DefinitionTarget {
+	binding := context.binding(world, site)?
 	if binding is SymbolId { return world.definition(binding) }
 	return none
 }
 
 fn (context TypeContext) binding(world &World,
-	spelling string) ?ReferenceTarget {
+	site hir.HeaderSite) ?ReferenceTarget {
 	file := world.scope(context.index.file)?
+	spelling := site.id
 	item := context.item()
 	if item.kind == .import_declaration {
 		edge := item.imported?
@@ -101,11 +118,17 @@ fn (context TypeContext) binding(world &World,
 	}
 	hint := hir.TypeName.named(spelling)?
 	name := hint.name
-	if hint.qualifier == '' {
+	if !site.attribute && hint.qualifier == '' {
 		if symbol := context.parameter(name) { return symbol }
+		if symbol := context.receiver_symbol(name, file) { return symbol }
 		if hir.TypeClass.builtin(name) != none { return none }
 	}
 	found := file.type_name(context, hint)
+	if site.attribute {
+		if found !is Definition { return none }
+		if !found.modifiers.has(.attribute) { return none }
+		return found.id
+	}
 	if found is Definition {
 		if found.is_type() { return found.id }
 		return none
@@ -144,6 +167,14 @@ pub fn (s BindingSites) within(range Span) BindingSites {
 	return BindingSites{s.values[start..end]}
 }
 
+fn (names BindingSites) collect(id SymbolId, file FileId,
+	mut items []Occurrence) {
+	for site in names.values {
+		if site.id.symbol != id { continue }
+		items << Occurrence{file, site.selection, site.id.kind}
+	}
+}
+
 struct TypedLocal {
 	kind hir.LocalKind
 	typ  ValueType
@@ -177,12 +208,32 @@ pub:
 	semantics &Region @[required]
 }
 
-pub fn (b BindingFacts) occurrences(symbol SymbolId, mut uses []Occurrence) {
+pub fn (b BindingFacts) occurrences(symbol SymbolId,
+	mut uses []Occurrence) bool {
 	file := b.semantics.index.file
-	for site in b.names.values {
-		if site.id.symbol != symbol { continue }
-		uses << Occurrence{file, site.selection, site.id.kind}
+	b.names.collect(symbol, file, mut uses)
+	mut ambiguous := false
+	for site in b.dependent {
+		if symbol !in site.targets { continue }
+		if site.targets.len > 1 { ambiguous = true }
+		kind := site.body.reference(site.id).occurrence(site.body)
+		uses << Occurrence{file, site.selection, kind}
 	}
+	return ambiguous
+}
+
+pub fn (b &BindingFacts) external() ReferenceIndex {
+	file := b.semantics.index.file
+	mut uses := []BoundUse{}
+	for site in b.names.values {
+		id := site.id.symbol
+		if id.kind != .declaration || id.owner.file == file { continue }
+		use := Occurrence{file, site.selection, site.id.kind}
+		uses << BoundUse{id, use}
+	}
+	for site in b.dependent { site.external(mut uses) }
+	sort_unique(mut uses)
+	return ReferenceIndex(uses)
 }
 
 pub fn (b BindingFacts) cache_cost() uint {
@@ -295,14 +346,15 @@ pub fn (mut scratch BindingBuffer) candidates(world &World,
 }
 
 fn (mut buffer BindingBuffer) binder(file FileScope, body &Body,
-	context ?TypeContext) BodyBinder {
+	context ?TypeContext, args ?&Substitution) BodyBinder {
 	count := body.inputs.len
 	if count > buffer.receivers.len {
 		buffer.receivers = ReceiverSlots{ len: count }
 	} else {
 		for i in 0 .. count { buffer.receivers[i].value = none }
 	}
-	binder := BodyBinder{file, body, context, buffer.receivers, none, []}
+	scope := ReceiverScope{file, args}
+	binder := BodyBinder{scope, body, context, buffer.receivers, []}
 	return binder.scoped()
 }
 
@@ -330,10 +382,8 @@ fn (mut b SourceBinder) collect(slot int) {
 	context := TypeContext.from(b.index, owner)
 	if has_body {
 		active := bodies[b.body]
-		binder := b.buffer.binder(b.FileScope, active, context)
 		b.body++
-		binder.references(item.is_template(), mut b)
-		if b.name == '' { binder.locals(mut b) }
+		b.collect_body(active, context, item)
 	}
 	if types {
 		refs := fragments[b.fragment].references
@@ -349,6 +399,41 @@ fn (mut b SourceBinder) collect(slot int) {
 	}
 }
 
+fn (mut out SourceBinder) collect_body(b &Body, context ?TypeContext,
+	item &hir.Item) {
+	name := out.name
+	if name != '' && !b.references.any(it.identifier() == name) { return }
+	file := out.FileScope
+	template := b.specializes(item)
+	binder := if b.effects == none {
+		out.buffer.binder(file, b, context)
+	} else {
+		input := file.body_query(b.owner)
+		facts := input.analyze(b, context, template)
+		facts.binder(file, context)
+	}
+	binder.references(template, mut out)
+	if name == '' { binder.locals(mut out) }
+}
+
+fn (mut b SourceBinder) reference(at ReferenceCursor,
+	target ?ReferenceTarget, deferred bool) {
+	body := at.body
+	range := body.reference_range(at.id) or { return }
+	use := body.reference(at.id)
+	if target != none && target is SymbolId {
+		access := use.occurrence(body)
+		ref := target.occurrence(body, access) or { return }
+		b.sites << NameSite[SymbolReference]{ref, range}
+		return
+	}
+	if target != none && target is MemberSet {
+		b.dependent << MemberSite{at, range, target}
+	} else if deferred {
+		b.dependent << MemberSite{at, range, []}
+	}
+}
+
 fn (mut b SourceBinder) declare(slot int) {
 	index := b.index
 	item := index.surface.items[slot]
@@ -356,9 +441,7 @@ fn (mut b SourceBinder) declare(slot int) {
 		DeclarationKind.from(item.kind) or { return }
 	}
 	for ordinal, name in item.names {
-		if name == '_' || name.contains('.') || !name.ends_with(b.name) {
-			continue
-		}
+		if name == '_' || !name.ends_with(b.name) { continue }
 		symbol := index.declaration(index.id(slot), ordinal) or { continue }
 		target := index.definition(symbol) or { continue }
 		b.sites << target.binding(target.selection, index.file)
@@ -369,7 +452,7 @@ fn (mut b SourceBinder) type_sites(references hir.HeaderRefs,
 	context TypeContext) {
 	for site in references.sites {
 		if !site.id.ends_with(b.name) { continue }
-		target := context.target(b.world, site.id) or { continue }
+		target := context.target(b.world, site) or { continue }
 		b.sites << target.binding(site.selection, b.index.file)
 	}
 }

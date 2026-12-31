@@ -4,12 +4,6 @@ import modules.task { Control }
 import modules.hir { DefinitionTarget, LocalMatch, Span, LocalRename }
 import modules.lexer { Identifier }
 
-pub struct Destination {
-	DefinitionTarget
-pub:
-	source Source
-}
-
 pub enum SignatureExtent {
 	header
 	members
@@ -43,8 +37,9 @@ pub fn (d Description) doc_lines() []string {
 
 @[noinit]
 pub struct Declaration {
-	Destination
+	DefinitionTarget
 pub:
+	source Source
 	item   &hir.Item
 	origin &hir.Origin
 }
@@ -52,12 +47,12 @@ pub:
 fn Declaration.from(source Source, target DefinitionTarget) Declaration {
 	surface := source.index().surface
 	slot := target.symbol.owner.ordinal - 1
-	hit := Destination{target, source}
-	return Declaration{hit, &surface.items[slot], &surface.origins[slot]}
+	item := &surface.items[slot]
+	return Declaration{target, source, item, &surface.origins[slot]}
 }
 
 pub fn (d Declaration) name() string {
-	return Identifier.unescape(d.item.names[d.symbol.slot])
+	return d.item.identifier(d.symbol.slot)
 }
 
 pub fn (d Declaration) describe(extent SignatureExtent) Description {
@@ -68,37 +63,23 @@ pub fn (d Declaration) describe(extent SignatureExtent) Description {
 	return Description{signature, d.origin.documentation.text(content)}
 }
 
-pub fn (d Declaration) local_search(project &Project) bool {
-	if !d.item.module_local() { return false }
-	if d.item.is_template() {
-		binding := InstanceGraph.bindings(project, d) or { return false }
-		return !binding.external
-	}
-	if !d.is_member() { return true }
-	found := project.declaration_references(d.symbol)
-	return !found.dispatch.has(.external)
-}
-
 pub fn (d Declaration) check_rename() ! {
 	item := d.item
 	Identifier.new(item.names[d.symbol.slot])!
 	if item.modifiers.has(.conditional) || item.modifiers.has(.incomplete) {
 		return error('ambiguous declaration')
 	}
-	foreign := item.kind in [.foreign_function, .foreign_struct]
-	union_type := item.kind == .foreign_union
-	if foreign || union_type || item.kind == .embedded_type {
+	if item.is_foreign() || item.kind == .embedded_type {
 		return error('rename requires an independent V declaration')
 	}
 	if item.parent < 0 { return }
 	parent := d.source.index().surface.items[item.parent]
+	if parent.kind in [.foreign_struct, .foreign_union] {
+		return error('cannot rename a foreign field')
+	}
 	if parent.kind == .interface_declaration {
 		return error('interface contracts require coordinated renames')
 	}
-}
-
-fn (d Declaration) is_member() bool {
-	return d.item.modifiers.has(.method) || d.item.parent >= 0
 }
 
 @[noinit]

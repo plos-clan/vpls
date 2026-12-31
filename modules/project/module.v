@@ -1,6 +1,6 @@
 module project
 
-import modules.vfs { DiskChanges, Store, FileId, Path }
+import modules.vfs { DiskChanges, Store, FileId, Path, View }
 import modules.sequence { SortedStrings }
 import modules.ast { ImportSummary }
 
@@ -15,6 +15,16 @@ fn (group Module[T]) linked(active bool) Module[T] {
 	if active || !path.globals { return group }
 	hidden := &ResolvedModule{ ...path, globals: false }
 	return Module[T]{hidden, group.files}
+}
+
+fn (group Module[T]) qualifier(modules []Module[T]) ?string {
+	own := group.path
+	if own !is &ResolvedModule { return none }
+	if own.import_path != '' { return own.import_path }
+	for caller in modules {
+		if name := caller.path.import_name(own.base) { return name }
+	}
+	return none
 }
 
 struct ModuleLayout {
@@ -57,6 +67,14 @@ pub fn (p ModulePath) identity() string {
 		string { p }
 		&ResolvedModule { p.base }
 	}
+}
+
+fn (source ModulePath) import_name(directory string) ?string {
+	if source !is &ResolvedModule { return none }
+	for edge in source.targets {
+		if edge.path == directory { return edge.module_path }
+	}
+	return none
 }
 
 @[noinit]
@@ -172,6 +190,12 @@ pub fn (g &ModuleImports) extend(mut queue []int, scope Reachability) {
 	if all.any(seen[it]) { queue = []int{len: edges.len, init: index} }
 }
 
+pub fn (g &ModuleImports) importers(slot int) []int {
+	mut modules := [slot]
+	g.callers.visit(mut modules, ...g.symbolic)
+	return modules
+}
+
 pub fn (g &ModuleImports) linked(slot int) []int {
 	if g.providers.len == 0 { return [] }
 	mut modules := [slot]
@@ -230,20 +254,30 @@ fn (modules ModuleSet) select(index int, direction Reachability,
 	return required.map(modules[it])
 }
 
-pub fn (modules ModuleSet) inputs(store &Store) !ModuleInputs {
-	mut inputs := ModuleInputs{ cap: modules.len }
-	for group in modules {
-		ids := store.loaded(group.files)!
-		inputs << Module[FileId]{group.path, ids}
-	}
-	return inputs
-}
-
 pub type Builds = []ModuleSet
+
+type ModuleFiles = map[&ResolvedModule]Module[vfs.FileId]
+
+fn (mut known ModuleFiles) bind(group Module[string], store &Store,
+	mut inputs ModuleInputs) ! {
+	path := group.path
+	if path is &ResolvedModule && path in known {
+		inputs << known[path]
+		return
+	}
+	loaded := Module[FileId]{path, store.loaded(group.files)!}
+	if path is &ResolvedModule { known[path] = loaded }
+	inputs << loaded
+}
 
 pub fn (sets Builds) inputs(store &Store) ![]ModuleInputs {
 	mut result := []ModuleInputs{cap: sets.len}
-	for modules in sets { result << modules.inputs(store)! }
+	mut known := ModuleFiles{}
+	for set in sets {
+		mut inputs := ModuleInputs{ cap: set.len }
+		for group in set { known.bind(group, store, mut inputs)! }
+		result << inputs
+	}
 	return result
 }
 
@@ -288,14 +322,16 @@ mut:
 @[heap]
 pub struct WorkspaceGraph {
 	SourceSelection
-	links &ContextLinks = &ContextLinks{}
+	links  &ContextLinks = &ContextLinks{}
+	owners ModuleOwners
 pub:
+	catalog  ?&WorkspaceCatalog
 	contexts []ModuleSet
 	files    map[string]WorkspaceFile
 	local    SortedStrings
 }
 
-pub fn (g &WorkspaceGraph) owns(uri string) bool {
+fn (g &WorkspaceGraph) owns(uri string) bool {
 	if g.local.includes(uri) { return true }
 	path := Path.from_uri(uri) or { return false }
 	return g.roots.includes(path)
@@ -315,10 +351,44 @@ pub fn (g &WorkspaceGraph) builds(uri string, via ?Reachability) !Builds {
 	return sets
 }
 
-pub fn (g &WorkspaceGraph) module_for(uri string,
-	config ?BuildConfig) ?GraphModule {
-	if config != none && g.config != config { return none }
-	if config == none && g.focus != '' && g.focus != uri { return none }
+pub fn (g &WorkspaceGraph) test_scope(m Membership, view View,
+	local bool) !TestScope {
+	rooted := g.roots.len > 0
+	if rooted && !g.owns(view.uri) { return TestScope{ graph: g } }
+	if !m.admits(view.uri, .consumers) { return TestScope{ graph: g } }
+	owner := m.owners[view.id] or { return TestScope{ graph: g } }
+	base := owner.path
+	restricted := local || !rooted
+	dirs := if restricted { m.directories } else { g.directories }
+	mut scope := TestScope{
+		directories: dirs
+		config:      m.config
+		graph:       g
+		local:       if restricted { base } else { '' }
+	}
+	if restricted { return scope }
+	scope.modules[base] = true
+	slots := g.owners[base] or { return scope }
+	for slot in slots {
+		links := g.imports(slot.context)!
+		callers := links.importers(slot.index)
+		group := g.contexts[slot.context]
+		for i in callers { scope.modules[group[i].path.identity()] = true }
+	}
+	return scope
+}
+
+pub fn (g &WorkspaceGraph) import_path(uri string) ?string {
+	file := g.files[uri] or { return none }
+	for slot in file.slots {
+		set := g.contexts[slot.context]
+		if path := set[slot.index].qualifier(set) { return path }
+	}
+	return none
+}
+
+pub fn (g &WorkspaceGraph) module_for(uri string) ?GraphModule {
+	if g.focus != '' && g.focus != uri { return none }
 	file := g.membership(uri)
 	if file.slots.len != 1 { return none }
 	return GraphModule{g, file.slots[0]}

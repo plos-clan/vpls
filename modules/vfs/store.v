@@ -190,6 +190,11 @@ pub fn (s &Store) open_count() int {
 	return s.opened.len
 }
 
+pub fn (s &Store) last_open_file() ?FileId {
+	if s.opened.len == 0 { return none }
+	return s.opened.last()
+}
+
 pub fn (s &Store) open_files() []FileId {
 	return s.opened.clone()
 }

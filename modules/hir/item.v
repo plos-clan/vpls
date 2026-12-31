@@ -1,6 +1,6 @@
 module hir
 
-import modules.ast { BuildImport, DeclarationKind, Passing }
+import modules.ast { BuildImport, DeclarationKind, Passing, ReferenceName }
 import modules.lexer { Identifier }
 import modules.syntax { Element, Kind, Tree, Walk }
 import modules.sequence { SortedStrings, partition_point }
@@ -15,6 +15,7 @@ pub enum Modifiers as u16 {
 	scoped
 	parameterized
 	flag_enum
+	attribute
 	options
 	no_return
 	incomplete
@@ -32,14 +33,7 @@ pub fn Modifiers.read(node Element) Modifiers {
 		if token == .kw_pub { flags.set(.exported) }
 		if child.kind == .receiver { flags.set(.method) }
 		if child.kind != .attribute_list { continue }
-		if node.kind == .enum_declaration && child.has_attribute('flag') {
-			flags.set(.flag_enum)
-		}
-		if node.kind == .struct_declaration && child.has_attribute('params') {
-			flags.set(.options)
-		}
-		if child.has_attribute('noreturn') { flags.set(.no_return) }
-		if child.contains(.attribute_condition) { flags.set(.conditional) }
+		flags |= Modifiers.attributes(node.kind, child)
 	}
 	proof := flags.has(.method) || node.kind == .interface_method
 	checked := proof || node.kind == .interface_declaration
@@ -47,8 +41,26 @@ pub fn Modifiers.read(node Element) Modifiers {
 	return flags
 }
 
+fn Modifiers.attributes(kind Kind, list Element) Modifiers {
+	mut flags := Modifiers.zero()
+	if list.contains(.attribute_condition) { flags.set(.conditional) }
+	for attr in list.children() {
+		if attr.kind != .attribute { continue }
+		name := ast.Name.spelling(attr) or { continue }
+		key := name.borrowed_text()
+		if key == 'noreturn' { flags.set(.no_return) }
+		flag := kind == .enum_declaration && key == 'flag'
+		if flag { flags.set(.flag_enum) }
+		if kind != .struct_declaration { continue }
+		if key == 'params' { flags.set(.options) }
+		if key == 'attribute' { flags.set(.attribute) }
+	}
+	return flags
+}
+
 pub enum DeclarationRole as u8 {
 	ordinary
+	provider
 	contract
 	program
 	test
@@ -61,11 +73,21 @@ pub fn DeclarationRole.entry(mode ast.RunMode) DeclarationRole {
 	}
 }
 
-pub fn DeclarationRole.of(node Element, name string, direct bool) DeclarationRole {
-	if node.kind in [.interface_declaration, .interface_method] {
-		return .contract
+pub fn DeclarationRole.of(node Element, name string,
+	direct bool) DeclarationRole {
+	match node.kind {
+		.interface_declaration, .interface_method { return .contract }
+		.struct_declaration, .union_declaration { return .provider }
+		.enum_declaration, .sum_declaration { return .provider }
+		.type_declaration { return .provider }
+		.function_declaration {}
+		else { return .ordinary }
 	}
-	if !direct || node.kind != .function_declaration { return .ordinary }
+	if node.lookup(.receiver) != none {
+		if !Identifier.unescape(name).is_identifier() { return .ordinary }
+		return .provider
+	}
+	if !direct { return .ordinary }
 	role := match true {
 		name == 'main' { DeclarationRole.program }
 		name.starts_with('test_') { DeclarationRole.test }
@@ -74,7 +96,7 @@ pub fn DeclarationRole.of(node Element, name string, direct bool) DeclarationRol
 	if !node.has_complete_header() { return .ordinary }
 	if node.lookup(.generic_parameters) != none { return .ordinary }
 	flags := Modifiers.read(node)
-	if flags.has(.method) || flags.has(.conditional) { return .ordinary }
+	if flags.has(.conditional) { return .ordinary }
 	params := node.lookup(.declaration_parameters) or { return .ordinary }
 	if params.lookup(.parameter) != none || node.lookup(.block) == none {
 		return .ordinary
@@ -175,6 +197,7 @@ pub fn (i &Item) is_function() bool {
 }
 
 pub fn (i &Item) declaration_kind() ?DeclarationKind {
+	if i.choices != none { return .sum_type }
 	kind := DeclarationKind.from(i.kind)?
 	if kind == .function && i.modifiers.has(.method) { return .method }
 	return kind
@@ -187,10 +210,22 @@ pub fn (i &Item) shares_namespace(other &Item) bool {
 	return left.receiver.name == right.receiver.name
 }
 
+pub fn (i &Item) is_foreign() bool {
+	return i.names.len == 1 && i.names[0].starts_with('C.')
+}
+
+pub fn (i &Item) identifier(slot int) string {
+	name := i.names[slot]
+	if name.starts_with('C.') { return name.all_after('.') }
+	return Identifier.unescape(name)
+}
+
 pub fn (i &Item) nominal_receiver() ?string {
 	method := i.method?
 	if method.receiver.shape.dereferenced().head() != .nominal { return none }
-	return method.receiver.name
+	receiver := method.receiver
+	if receiver.qualifier == 'C' { return 'C.' + receiver.name }
+	return receiver.name
 }
 
 pub fn (i &Item) accepts_method_shape(method &Item) bool {
@@ -206,9 +241,13 @@ fn (i &Item) receiver_passing() Passing {
 	return if i.modifiers.has(.mutable) { Passing.writable } else { .value }
 }
 
+pub fn (i &Item) is_member() bool {
+	return i.modifiers.has(.method) || i.parent >= 0
+}
+
 pub fn (i &Item) module_local() bool {
-	if i.kind == .global_binding { return false }
-	return i.parent < 0 && !i.modifiers.has(.exported)
+	if i.kind in [.global_binding, .foreign_function] { return false }
+	return !i.is_member() && !i.modifiers.has(.exported)
 }
 
 pub struct Span {
@@ -224,6 +263,10 @@ pub fn (s Span) < (other Span) bool {
 
 fn Span.trimmed(node Element) Span {
 	return Span{node.start, node.trimmed_end()}
+}
+
+pub fn (s Span) text(content string) string {
+	return content.substr_unsafe(s.start, s.end)
 }
 
 pub fn (s Span) shift(offset int) Span {
@@ -245,8 +288,14 @@ pub fn (s Span) exact(tree &Tree, kind Kind) ?Element {
 	return none
 }
 
-pub fn (s Span) text(content string) string {
-	return content.substr_unsafe(s.start, s.end)
+pub fn (s Span) same_content(prior Span, text string, old string) bool {
+	if s.start != prior.start { return false }
+	if s.end == prior.end { return s.text(text) == prior.text(old) }
+	end := int_min(s.end, prior.end)
+	common := Span{s.start, end}
+	if common.text(text) != common.text(old) { return false }
+	if s.end > end { return Span{end, s.end}.text(text).is_blank() }
+	return Span{end, prior.end}.text(old).is_blank()
 }
 
 pub struct ParameterSite {
@@ -304,14 +353,15 @@ fn (o Origin) shifted(sites []Span, offset int) Origin {
 	}
 }
 
-pub fn (o &Origin) next_use(text string, name string, hit int) ?int {
+pub fn (o &Origin) next_use(text string,
+	name ReferenceName, hit int) ?int {
 	if hit >= o.range.end { return hit }
 	start := o.range.start
-	at := if hit < start { Identifier.find(text, name, start)? } else { hit }
+	at := if hit < start { name.find(text, start)? } else { hit }
 	if o.name_count != 1 { return at }
 	site := Span{at, at + name.len}
 	if site != o.sites[0] { return at }
-	return Identifier.find(text, name, site.end)
+	return name.find(text, site.end)
 }
 
 fn (o &Origin) selections(kind SymbolKind) []Span {
@@ -336,8 +386,9 @@ pub:
 	imports           []&Import
 	aliases           map[string][]int
 	selected          map[string][]int
-	templates         []int
+	has_templates     bool
 	globals           []int
+	foreign           []int
 	container_methods []int
 }
 
@@ -345,16 +396,19 @@ fn Declarations.from(name string, items []Item) SharedDeclarations {
 	mut imports := []&Import{}
 	mut selected := map[string][]int{}
 	mut aliases := map[string][]int{}
-	mut templates := []int{}
+	mut templates := false
 	mut globals := []int{}
+	mut foreign := []int{}
 	mut methods := []int{}
 	mut complete := true
 	mut names := 0
 	for slot, item in items {
 		flags := item.modifiers
-		if flags.has(.scoped) { continue }
+		external := item.is_foreign()
+		if external { foreign << slot }
+		if external || flags.has(.scoped) { continue }
 		if item.kind == .global_binding { globals << slot }
-		if item.is_template() { templates << slot }
+		if item.is_template() { templates = true }
 		if flags.has(.method) {
 			if item.nominal_receiver() == none { methods << slot }
 			continue
@@ -377,8 +431,9 @@ fn Declarations.from(name string, items []Item) SharedDeclarations {
 		imports:           imports
 		selected:          selected
 		aliases:           aliases
-		templates:         templates
+		has_templates:     templates
 		globals:           globals
+		foreign:           foreign
 		container_methods: methods
 	}
 }

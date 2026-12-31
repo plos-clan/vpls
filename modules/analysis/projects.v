@@ -1,8 +1,15 @@
 module analysis
 
 import modules.storage { Cache }
+import modules.hir
 import modules.project { Membership, Module, ModuleInputs }
 import modules.vfs { FileId, View }
+
+enum CacheLayer {
+	results
+	lookups
+	calls
+}
 
 struct ProjectQuery {
 	modules ModuleInputs
@@ -38,6 +45,19 @@ fn (mut q ProjectQuery) refresh(mut files Files) !&Project {
 	}
 	q.verified_at = changes.revision
 	return q.snapshot
+}
+
+fn (mut q ProjectQuery) trim(limit uint, layer CacheLayer) uint {
+	mut p := q.snapshot
+	if layer == .results { return p.dispatches.trim_results(limit) }
+	if layer == .calls { return p.dispatches.trim_calls(limit) }
+	used := p.world.trim(limit)
+	memo := p.occurrences or { return used }
+	uses := uint(memo.found.items.cap) * sizeof(hir.Occurrence)
+	pending := uint(memo.pending.len) * (sizeof(FileId) + sizeof(bool))
+	if uses + pending <= limit - used { return used + uses + pending }
+	p.occurrences = none
+	return used
 }
 
 @[heap]
@@ -96,10 +116,10 @@ fn (mut m ProjectMemo) overhead(files &Files) ?uint {
 pub struct Projects {
 	files &Files
 mut:
-	scope           &DependencyScope = &DependencyScope{}
-	workspace_query ?ProjectQuery
-	projects        map[FileId]&ProjectEntry
-	cache           &Cache[ProjectMemo] = &Cache[ProjectMemo]{}
+	scope      &DependencyScope = &DependencyScope{}
+	workspaces []ProjectQuery
+	projects   map[FileId]&ProjectEntry
+	cache      &Cache[ProjectMemo] = &Cache[ProjectMemo]{}
 pub mut:
 	structure u64
 }
@@ -198,17 +218,32 @@ pub fn (mut d Projects) project(view View) !&Project {
 
 pub fn (mut d Projects) workspace(inputs ModuleInputs,
 	base ?&Project) !&Project {
-	if mut query := d.workspace_query {
-		if query.modules == inputs { return query.refresh(mut d.files) }
-	}
 	if mut entry := d.cache.latest {
-		current := entry.value.modules
-		if current == inputs { return d.refresh(mut entry) }
+		if entry.value.modules == inputs { return d.refresh(mut entry) }
 	}
-	query := ProjectQuery.capture(mut d.files, inputs, base)!
-	d.workspace_query = query
+	return d.contexts([inputs], base)![0]
+}
+
+pub fn (mut d Projects) contexts(inputs []ModuleInputs,
+	base ?&Project) ![]&Project {
+	mut results := []&Project{cap: inputs.len}
+	if inputs.len == 0 { return results }
+	for i, modules in inputs {
+		if i >= d.workspaces.len { break }
+		mut query := &d.workspaces[i]
+		if query.modules != modules { break }
+		results << query.refresh(mut d.files)!
+	}
+	ready := results.len
+	if ready == inputs.len && ready == d.workspaces.len { return results }
+	d.workspaces.trim(ready)
+	for modules in inputs[ready..] {
+		query := ProjectQuery.capture(mut d.files, modules, base)!
+		d.workspaces << query
+		results << query.snapshot
+	}
 	d.files.pin(d.owned_inputs())
-	return query.snapshot
+	return results
 }
 
 fn (mut d Projects) refresh(mut entry ProjectEntry) !&Project {
@@ -231,7 +266,7 @@ pub fn (mut d Projects) retain_open() {
 		d.files.clear()
 		return
 	}
-	d.workspace_query = none
+	d.workspaces = []ProjectQuery{}
 	d.prune(none)
 	d.files.retain(d.owned_inputs())
 }
@@ -262,7 +297,7 @@ fn (p &Projects) owned_inputs() map[FileId]bool {
 		scope := p.scope.owners[root] or { continue }
 		retained[scope.context] = true
 	}
-	if query := p.workspace_query { query.modules.retain(mut inputs) }
+	for query in p.workspaces { query.modules.retain(mut inputs) }
 	for id in p.files.store.open_files() {
 		inputs[id] = true
 		owner := p.scope.owners[id] or { continue }
@@ -274,8 +309,13 @@ fn (p &Projects) owned_inputs() map[FileId]bool {
 }
 
 pub fn (mut p Projects) trim() []string {
+	limit := p.files.cache_limit()
+	mut left := limit
+	for tier in [CacheLayer.results, .lookups, .calls]! {
+		for mut q in p.workspaces { left -= q.trim(left, tier) }
+		for _, mut e in p.projects { left -= e.value.trim(left, tier) }
+	}
 	if p.projects.len < 2 { return p.files.trim() }
-	limit := p.files.parsing.limit
 	last := p.cache.cutoff(limit, p.files) or {
 		return p.files.trim()
 	}

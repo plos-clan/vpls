@@ -99,6 +99,8 @@ fn (mut q HighlightQuery) highlight(token Element) Highlight {
 			continue
 		}
 		if !selection.contains(range) { break }
+		declared := site.id.kind == .declaration
+		if !declared && !token.token.is_binding_name() { break }
 		return q.classify(site.id, range)
 	}
 	return fallback

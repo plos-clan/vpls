@@ -150,9 +150,10 @@ pub:
 @[noinit]
 pub struct Assignment {
 pub:
-	targets Bindings
-	values  Walk
-	mode    AssignmentMode
+	targets  Bindings
+	values   Walk
+	mode     AssignmentMode
+	operator Element
 }
 
 pub fn Assignment.cast(node Element) ?Assignment {
@@ -163,7 +164,8 @@ pub fn Assignment.cast(node Element) ?Assignment {
 		mutable = mutable || left.token == .kw_mut
 		left = parts.part()?
 	}
-	op := parts.token()?.token
+	operator := parts.token()?
+	op := operator.token
 	mode := match node.kind {
 		.local_declaration, .guard_expression {
 			if op != .declare { return none }
@@ -186,7 +188,7 @@ pub fn Assignment.cast(node Element) ?Assignment {
 	}
 	mut names := Binding.names(left)
 	names.mutable = mutable
-	return Assignment{names, values, mode}
+	return Assignment{names, values, mode, operator}
 }
 
 pub fn (a Assignment) layout(control Control) ?BindingLayout {
@@ -269,6 +271,7 @@ pub fn Name.spelling(node Element) ?Name {
 	mut last := ?lexer.Token(none)
 	for token in tokens {
 		if !token.is_significant_token() { continue }
+		if node.kind == .attribute && token.token == .colon { break }
 		if last == none { start = token.start }
 		width += token.end - token.start
 		last = lexer.Token{token.token, token.start, token.end}
@@ -283,6 +286,7 @@ pub fn (n Name) text() string {
 	}
 	mut name := strings.new_builder(n.width)
 	for token in n.syntax.children() {
+		if token.start >= n.last.end { break }
 		if !token.is_significant_token() { continue }
 		name.write_string(token.borrowed_text())
 	}
@@ -329,6 +333,9 @@ pub fn NamePath.cast(node Element) ?NamePath {
 
 pub fn NamePath.access(node Element) ?NamePath {
 	mut value := node.ungroup()?
+	if value.kind == .guard_binding {
+		value = value.children().only_node()?
+	}
 	mut members := []Element{}
 	for value.kind == .member_expression {
 		field := Selector.cast(value)?
@@ -376,15 +383,17 @@ pub fn MatchInputs.cast(node Element) ?MatchInputs {
 	mut op := parts.token()?.token
 	if op == .bang { op = parts.token()?.token }
 	right := parts.node()?
-	if op == .kw_in && right.kind == .array_literal {
-		return MatchInputs{left, right}
+	inputs := MatchInputs{left, right}
+	if op in [.equal, .not_equal] {
+		if Selector.shorthand(right) != none { return inputs }
+		Selector.shorthand(left)?
+		return MatchInputs{right, left}
 	}
-	if op !in [.equal, .not_equal] { return none }
-	if Selector.shorthand(right) != none {
-		return MatchInputs{left, right}
+	if op != .kw_in || right.kind != .array_literal { return none }
+	for entry in right.children() {
+		if Selector.implicit(entry) != none { return inputs }
 	}
-	Selector.shorthand(left)?
-	return MatchInputs{right, left}
+	return none
 }
 
 pub fn (m MatchInputs) patterns() Walk {

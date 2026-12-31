@@ -1,8 +1,8 @@
 module server
 
 import modules.analysis { Declaration, DefinitionSite, Project }
-import modules.hir { Occurrences, DefinitionLink }
-import modules.project { BuildConfig, Builds, Reachability }
+import modules.hir { DefinitionLink, Occurrences }
+import modules.project { Reachability }
 import modules.resolve { MemberSite }
 import modules.sequence { sort_unique }
 import modules.vfs { FileId }
@@ -64,6 +64,15 @@ fn (q ProjectPosition) target(site DefinitionSite) ?WorkspaceDeclaration {
 	return WorkspaceDeclaration{owner, q, member.selection, member}
 }
 
+fn (q ProjectPosition) contexts(read WorkspaceRead, uri string,
+	via ?Reachability) ![]&Project {
+	sets := read.graph.builds(uri, via)!
+	if sets.len == 0 { return [q.project] }
+	inputs := read.load(sets)!
+	mut d := q.documents
+	return d.projects.contexts(inputs, q.project)
+}
+
 fn (q ProjectPosition) references(set ReferenceSet) ![]Location {
 	found := q.occurrences(none)!
 	return set.locations(found, q.documents)
@@ -72,81 +81,59 @@ fn (q ProjectPosition) references(set ReferenceSet) ![]Location {
 fn (q ProjectPosition) occurrences(file ?FileId) !Occurrences {
 	site := q.site(.symbol) or { return hir.no_occurrences }
 	target := q.target(site) or { return q.project.usages(site, file) }
-	mut items := []hir.Occurrence{}
-	builds := target.builds(SearchScope.uses)!
-	for i in 0 .. builds.len() {
-		snapshot := builds.project(i)!
-		found := snapshot.usages(site, file)
-		q.documents.files.poll(0)!
-		if builds.len() == 1 { return found }
-		items << found.items
+	if target.member == none {
+		search := target.search(.uses)!
+		return search.occurrences(file)
 	}
-	return Occurrences.sorted(mut items)
+	mut uses := []hir.Occurrence{}
+	for decl in target.declarations()! {
+		at := q.focus(decl)!
+		item := WorkspaceDeclaration{decl, at, target.range, none}
+		uses << item.search(.uses)!.occurrences(file)!.items
+	}
+	return Occurrences.sorted(mut uses)
 }
 
-enum SearchScope {
-	uses
-	hierarchy
+fn (q ProjectPosition) focus(decl Declaration) !ProjectPosition {
+	file := decl.symbol.owner.file
+	if q.project.source(file) != none { return q }
+	mut d := q.documents
+	view := d.project_view(file)!
+	model := d.project(view)!
+	return ProjectPosition{d, model, file, decl.selection.start}
 }
 
-struct WorkspaceBuilds {
-	WorkspaceRead
-	base   &Project
-	symbol hir.SymbolId
-	inputs []project.ModuleInputs
-	local  []&Project
+fn (p ProjectPosition) implementations[T]() ![]T {
+	mut d := p.documents
+	source := p.project.source(p.file) or { return stale_target }
+	uri := source.view.uri
+	graph := d.graph or { &empty_workspace }
+	mut projects := [p.project]
+	if graph.membership(uri).slots.len > 1 {
+		read := WorkspaceRead.open(mut d, .consumers)!
+		projects = p.contexts(read, uri, none)!
+	}
+	point := DocumentPosition{source, p.offset, d}
+	mut hits := []T{}
+	for model in projects {
+		at := ProjectPosition{ ...p, project: model }
+		at.collect_providers(point, mut hits)!
+	}
+	sort_unique(mut hits)
+	return hits
 }
 
-fn (b &WorkspaceBuilds) len() int {
-	return b.inputs.len + b.local.len
-}
-
-fn (b WorkspaceBuilds) project(slot int) !&Project {
-	mut documents := b.documents
-	documents.files.poll(0)!
-	if slot >= b.inputs.len { return b.local[slot - b.inputs.len] }
-	snapshot := documents.projects.workspace(b.inputs[slot], b.base)!
-	snapshot.declared(b.symbol) or { return error('stale declaration') }
-	return snapshot
-}
-
-fn (b WorkspaceBuilds) collect[T](mut visitor T) ! {
-	for slot in 0 .. b.len() { visitor.collect(b.project(slot)!)! }
-	b.documents.files.poll(0)!
-}
-
-struct TestQuery {
-	owner  FileId
-	name   string
-	config ?BuildConfig
-}
-
-struct TestMatches {
-	TestQuery
-mut:
-	version WorkspaceVersion
-	inputs  map[FileId]project.ModuleInputs
-}
-
-fn (mut m TestMatches) include(uri string, read &WorkspaceRead) ! {
-	if !read.contains_name(uri, m.name)! { return }
-	mut d := read.documents
-	id := d.file(uri)!
-	membership := read.membership(uri, m.config)!
-	owner := membership.owners[m.owner] or { return }
-	m.inputs[id] = membership.groups[owner.context]
-}
-
-struct MemberTargets {
-	site MemberSite
-mut:
-	items []Declaration
-}
-
-fn (mut t MemberTargets) collect(p &Project) ! {
-	for symbol in p.members(t.site).symbols {
-		if t.items.any(it.symbol == symbol) { continue }
-		t.items << p.declared(symbol) or { continue }
+fn (p ProjectPosition) collect_providers[T](point DocumentPosition,
+	mut hits []T) ! {
+	query := p.project.implementation_at(p.file, p.offset) or { return }
+	decl := query.Declaration
+	target := WorkspaceDeclaration{decl, p, query.origin_range, none}
+	origin := point.origin[T](target.range)!
+	search := target.search(.hierarchy)!
+	d := p.documents
+	for id in search.providers(query)! {
+		found := d.declaration(id.symbol())!
+		hits << d.locate[T](found.DefinitionTarget, origin)!
 	}
 }
 
@@ -159,54 +146,48 @@ struct WorkspaceDeclaration {
 
 fn (t WorkspaceDeclaration) declarations() ![]Declaration {
 	member := t.member or { return [t.Declaration] }
-	mut targets := MemberTargets{ site: member }
-	builds := t.builds(SearchScope.uses)!
-	builds.collect(mut targets)!
-	return targets.items
-}
-
-fn (t WorkspaceDeclaration) builds(search SearchScope) !WorkspaceBuilds {
-	mut documents := t.at.documents
-	base := t.at.project
-	full := search == .hierarchy
-	local := !full && t.local_search(base)
-	mut read := WorkspaceRead{ documents: documents }
-	mut sets := Builds{}
-	if local {
-		read = WorkspaceRead.local(mut documents)
+	ids := if member.targets.len > 0 {
+		member.targets
 	} else {
-		read = WorkspaceRead.open(mut documents, .consumers)!
-		reach := if full { none } else { Reachability.consumers }
-		sets = read.graph.builds(t.source.view.uri, reach)!
+		calls := t.search(.dispatch)!.bindings()!
+		calls.members[t.range.start] or { return [] }
 	}
-	inputs := read.load(sets)!
-	mut projects := t.tests(read)!
-	view := documents.project_view(t.at.file)!
-	if sets.len == 0 || read.graph.membership(view.uri).slots.len == 0 {
-		projects << base
-	}
-	return WorkspaceBuilds{read, base, t.symbol, inputs, projects}
+	d := t.at.documents
+	return ids.map(d.declaration(it)!)
 }
 
-fn (t WorkspaceDeclaration) tests(r WorkspaceRead) ![]&Project {
-	mut d := r.documents
-	uri := t.source.view.uri
-	if d.folders.paths.len > 0 && !r.graph.owns(uri) { return [] }
-	modules := d.projects.modules()
-	query := TestQuery{t.symbol.owner.file, t.name(), modules.config}
-	current := d.tests.version == WorkspaceVersion.of(d)
-	if !current || query != d.tests.TestQuery {
-		mut matches := TestMatches{ TestQuery: query }
-		tests := modules.tests(uri, d.store.open_uris())!
-		for test in tests { matches.include(test, &r)! }
-		matches.version = WorkspaceVersion.of(d)
-		d.tests = matches
+fn (t WorkspaceDeclaration) search(scope SearchScope) !DeclarationSearch {
+	mut d := t.at.documents
+	local := scope == .uses && t.item.module_local()
+	read := if local {
+		WorkspaceRead.local(mut d)
+	} else {
+		WorkspaceRead.open(mut d, .consumers)!
 	}
-	mut projects := []&Project{cap: d.tests.inputs.len}
-	for id, inputs in d.tests.inputs {
-		if id == t.at.file { continue }
-		d.synchronized(id)!
-		projects << d.files.snapshot(inputs, t.at.project)!
+	d.search.refresh(d)
+	graph := read.graph
+	view := t.source.view
+	in_graph := !local && graph.membership(view.uri).slots.len > 0
+	same := t.at.file == view.id
+	if !in_graph && !same {
+		entry := d.search.cache.insert(FileSearch{ id: view.id }, .pinned)
+		return DeclarationSearch{t, read, entry, local, none}
 	}
-	return projects
+	cache := d.search.file(view.id)
+	mut extra := ?&Project(none)
+	if !same && graph.membership(d.store.uri(t.at.file)!).slots.len == 0 {
+		extra = t.at.project
+	}
+	return DeclarationSearch{t, read, cache, local, extra}
+}
+
+fn (t WorkspaceDeclaration) collect[T](scope SearchScope, mut result T) ! {
+	q := t.search(scope)!
+	projects, tests := q.builds(scope)!
+	mut entry := q.cache
+	entry.changed()
+	for p in projects { result.collect(p)! }
+	for test in tests { result.collect(test.snapshot(q.at)!)! }
+	if extra := q.extra { result.collect(extra)! }
+	q.at.documents.files.poll(0)!
 }

@@ -35,9 +35,9 @@ fn test_membership_groups_share_inputs_without_overwriting_first_ownership() {
 	b := store.id('file:///two.v')?
 	shared := store.id('file:///lib.v')?
 	assert membership.groups.map(it.len) == [2, 2]
-	assert membership.owners[a] == ModuleScope{a, 0}
-	assert membership.owners[b] == ModuleScope{b, 1}
-	assert membership.owners[shared] == ModuleScope{shared, 0}
+	assert membership.owners[a] == ModuleScope{a, 0, 'main'}
+	assert membership.owners[b] == ModuleScope{b, 1, 'main'}
+	assert membership.owners[shared] == ModuleScope{shared, 0, 'lib'}
 }
 
 fn test_membership_load_rejects_invalid_and_missing_sources_atomically() {

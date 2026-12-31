@@ -2192,6 +2192,59 @@ fn test_stdio_selected_field_lenses_use_negotiated_positions() {
 	client.shutdown()!
 }
 
+fn test_stdio_contract_lenses_follow_qualified_interface_uses() {
+	root := TempDir.create('contracts')!
+	defer { root.remove() }
+	api := 'pub interface Price {\n price() int\n}'
+	offer := 'fn quote() buy.Price { return Item{} }'
+	lines := [
+		'module main',
+		'import shop.buyer as buy',
+		'import seller',
+		'struct Item implements seller.Price {}',
+		'fn (v Item) price() int { return 1 }',
+		offer,
+	]
+	source := lines.join('\n')
+	files := FixtureFiles({
+		'v.mod':            'Module {}'
+		'shop/buyer/api.v': 'module buyer\n' + api
+		'seller/api.v':     'module seller\n' + api
+		'main.v':           source
+	})
+	files.write(root)!
+	mut client := Client.start()
+	defer { client.child.close() }
+	base := root.uri()
+	show := '"showReferencesCommand":"client.locations"'
+	options := '{${show},"codeLens":{"references":false}}'
+	params := '{"rootUri":"${base}","capabilities":{},' +
+		'"initializationOptions":${options}}'
+	client.initialize(params)!
+	uri := base + '/main.v'
+	mut doc := RepositoryDocument{ uri: uri, content: source }
+	doc.open(mut client)
+	query := json2.encode(lsp.DocumentParams{lsp.DocumentIdentifier{uri}})
+	lenses := client.document[[]ListedLens]('codeLens', query)!
+	assert lenses.len == 2
+	buyer := base + '/shop/buyer/api.v'
+	seller := base + '/seller/api.v'
+	title := 'implements buy.Price, seller.Price'
+	typ := Range{Position{1, 14}, Position{1, 19}}
+	method := Range{Position{2, 1}, Position{2, 6}}
+	expected := [Location{buyer, typ}, Location{seller, typ}]
+	assert client.lens_locations(lenses[0], title, uri)! == expected
+	both := [Location{buyer, method}, Location{seller, method}]
+	assert client.lens_locations(lenses[1], title, uri)! == both
+	updated := source.replace('return Item{}', 'panic("offline")')
+	doc.change([Edit{ text: updated }], mut client)!
+	current := client.document[[]ListedLens]('codeLens', query)!
+	remaining := 'implements Price'
+	hits := client.lens_locations(current[1], remaining, uri)!
+	assert hits == [Location{seller, method}]
+	client.shutdown()!
+}
+
 fn test_stdio_resolves_code_lenses_across_build_contexts() {
 	root := TempDir.create('lenses')!
 	defer { root.remove() }
@@ -2228,7 +2281,7 @@ fn test_stdio_resolves_code_lenses_across_build_contexts() {
 	doc.open(mut client)
 	query := json2.encode(lsp.DocumentParams{lsp.DocumentIdentifier{uri}})
 	lenses := client.document[[]ListedLens]('codeLens', query)!
-	assert lenses.len == 7
+	assert lenses.len == 9
 	assert lenses[1].range == Range{Position{3, 14}, Position{3, 20}}
 	assert lenses[1].data?.kind == .implementation
 	assert lenses[2].data?.kind == .reference
@@ -2242,7 +2295,8 @@ fn test_stdio_resolves_code_lenses_across_build_contexts() {
 	}
 	os.write_file(caller, saved)!
 	os.write_file(dep, dependency)!
-	assert client.lens_locations(lenses[2], '0 references', uri)!.len == 0
+	hidden := client.call('codeLens/resolve', json2.encode(lenses[2]))!
+	assert 'command' !in hidden as map[string]json2.Any
 	found := client.lens_locations(lenses[1], '3 implementations', uri)!
 	local := Range{Position{3, 7}, Position{3, 12}}
 	common := Range{Position{4, 11}, Position{4, 17}}

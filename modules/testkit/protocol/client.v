@@ -44,6 +44,7 @@ pub struct ClientOptions {
 pub:
 	source ?server.WorkspaceSource
 	root   ?string
+	lenses ?lsp.LensOptions
 }
 
 @[heap]
@@ -163,7 +164,8 @@ pub fn Client.initialize(capabilities string, options ClientOptions) !&Client {
 	}
 	mut client := &Client{store, memory, Session.new(store, provider)}
 	root := json2.encode(options.root)
-	params := '{"rootUri":${root},"capabilities":${capabilities}}'
+	params := '{"rootUri":${root},"capabilities":${capabilities},' +
+		'"initializationOptions":${json2.encode(options.lenses)}}'
 	response := client.request('initialize', params)!
 	if response.outcome !is Payload { return error(response.encode()) }
 	client.notify('initialized', '{}')!

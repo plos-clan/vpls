@@ -24,6 +24,41 @@ enum TypeView {
 	initializer
 }
 
+struct AliasChain {
+	world &World
+	view  AliasView
+mut:
+	visited []ItemId
+}
+
+fn (mut chain AliasChain) step(owner ItemId,
+	args ?&Substitution) ?ValueType {
+	w := chain.world
+	if args == none { return w.alias_type(owner, chain.view) }
+	if owner in chain.visited { return none }
+	chain.visited << owner
+	return w.value_type(owner, args)
+}
+
+fn (mut chain AliasChain) resolve(value ValueType) ?ValueType {
+	mut typ := value
+	for typ.shape.head() == .nominal {
+		owner := typ.head.alias_owner() or { break }
+		typ = chain.step(owner, typ.arguments)?
+	}
+	return typ
+}
+
+fn (mut chain AliasChain) base(receiver MemberBase) ?MemberBase {
+	w := chain.world
+	source := w.facts.members.scopes[receiver.slot]
+	if source.kind != .alias { return none }
+	parent := chain.step(source.owner, receiver.arguments)?
+	file := w.scope(source.owner.file)?
+	base := file.member_owner(parent)?
+	return MemberBase{w.member_scope(base.owner)?, parent.arguments}
+}
+
 fn (w &World) alias_type(owner ItemId, view AliasView) ?ValueType {
 	mut fact := w.type_fact(owner)?
 	initial := fact.value?
@@ -33,11 +68,12 @@ fn (w &World) alias_type(owner ItemId, view AliasView) ?ValueType {
 		fact.alias = checking_alias
 		trail << fact
 		value := fact.value or { break }
-		next := value.head.alias_owner() or {
+		next := value.head.alias_owner()
+		if next == none || value.arguments != none {
 			fact.alias = fact
 			break
 		}
-		fact = w.type_fact(next) or { break }
+		fact = w.type_fact(next?) or { break }
 	}
 	mut target := fact.alias
 	if target == checking_alias { target = AliasState.invalid }
@@ -56,13 +92,11 @@ fn (w &World) alias_type(owner ItemId, view AliasView) ?ValueType {
 fn (w &World) representation(value ValueType, view TypeView) ?ValueType {
 	mut typ := value
 	mut borrowed := false
+	mut chain := AliasChain{ world: w, view: .resolved }
 	for {
+		typ = chain.resolve(typ)?
 		layer := typ.shape.head()
-		if layer == .nominal {
-			owner := typ.head.alias_owner() or { return typ }
-			typ = w.alias_type(owner, .resolved)?
-			continue
-		}
+		if layer == .nominal { return typ }
 		if view == .receiver && layer == .reference {
 			typ = ValueType{ ...typ, shape: typ.shape.dereferenced() }
 			continue
@@ -77,6 +111,15 @@ fn (w &World) representation(value ValueType, view TypeView) ?ValueType {
 		typ = typ.project(.option)?
 	}
 	return none
+}
+
+fn (w &World) interface_type(value ValueType) ?ValueType {
+	mut typ := w.representation(value, .receiver)?
+	if typ.shape.head().unwraps(.unwrap) {
+		typ = w.representation(typ.project(.unwrap)?, .receiver)?
+	}
+	if typ.nominal()?.kind != .interface_type { return none }
+	return typ
 }
 
 fn (w &World) constructible(typ ValueType) bool {

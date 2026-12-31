@@ -30,11 +30,14 @@ fn RenameBinding.at(p DocumentPosition) !RenameBinding {
 	missing := Fault{.request_failed, 'no declaration at rename position'}
 	site := query.site(.symbol) or { return missing }
 	target := query.target(site) or { return missing }
+	Identifier.new(target.range.text(p.view.text.content)) or {
+		return Fault{.request_failed, 'rename requires an identifier'}
+	}
 	if target.member == none { return target }
 	decls := target.declarations()!
 	if decls.len == 0 { return missing }
 	if decls.len > 1 {
-		return Fault{.request_failed, 'generic member has multiple targets'}
+		return Fault{.request_failed, 'member has multiple targets'}
 	}
 	return WorkspaceDeclaration{decls[0], query, target.range, none}
 }
@@ -131,7 +134,7 @@ fn WorkspaceRename.plan(decl WorkspaceDeclaration,
 	mut d := decl.at.documents
 	owner := decl.source.view.uri
 	anchor := d.store.uri(decl.at.file)!
-	local := decl.local_search(decl.at.project)
+	local := decl.item.module_local()
 	mut files := if local { []string{} } else { d.store.open_uris() }
 	for uri in [owner, anchor] {
 		if uri !in files { files << uri }

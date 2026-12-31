@@ -24,10 +24,17 @@ enum OperandKind as u8 {
 	stored
 }
 
+pub type TestedType = Shaped[ReferenceId]
+
+pub type TypeChoices = []TestedType
+
+pub type Narrowing = TestedType | TypeChoices | ValueOrigin
+
 pub struct Refinement {
 pub:
-	call  ?ReferenceId
-	value ?ValueOrigin
+	subject ?ReferenceId
+	call    ?ReferenceId
+	proof   ?Narrowing
 }
 
 pub struct ReferenceUse {
@@ -35,6 +42,17 @@ pub struct ReferenceUse {
 	source OperandKind
 pub:
 	kind ReferenceKind
+}
+
+pub fn (r ReferenceUse) parent(body &Body) ?ReferenceId {
+	if r.source == .none { return none }
+	if r.source != .stored { return ReferenceId{r.slot} }
+	input := body.operands[r.slot].source
+	if input !is ValueOrigin { return none }
+	for step in body.projections(input) {
+		if step in [.index, .slice, .checked_index] { return none }
+	}
+	return input.reference()
 }
 
 pub fn (r ReferenceUse) operand(body &Body) ?ExpectedType {
@@ -67,6 +85,10 @@ pub enum ReferenceKind as u8 {
 	value
 	discarded
 	computed
+	implicit_call
+	element_call
+	field_iteration
+	comptime_branch
 	write
 	callee
 	type_name
@@ -86,6 +108,10 @@ fn ReferenceKind.sql(word string) ?ReferenceKind {
 		'left', 'right', 'inner', 'full', 'cross' { .type_name }
 		else { none }
 	}
+}
+
+pub fn (kind ReferenceKind) implicit_call() bool {
+	return kind in [.computed, .implicit_call, .element_call]
 }
 
 pub fn (kind ReferenceKind) enum_shorthand() bool {
@@ -129,7 +155,7 @@ pub fn (r Reference) qualifier(body &Body) ?ReferenceId {
 
 pub fn (r Reference) occurrence(body &Body) OccurrenceKind {
 	if r.kind == .write { return .modification }
-	if r.kind != .callee { return .reference }
+	if r.kind != .callee && !r.kind.implicit_call() { return .reference }
 	function := body.scopes[r.scope.index].function
 	return if function == 0 { OccurrenceKind.call } else { .reference }
 }

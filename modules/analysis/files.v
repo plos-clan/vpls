@@ -145,16 +145,19 @@ fn (mut d Files) input(view View) &FileEntry {
 
 pub fn (mut d Files) seed(sources project.CapturedSources) {
 	for uri, file in sources {
-		parsed := file.syntax or { continue }
+		parsed := file.syntax
+		if file.disk == none && parsed == none { continue }
 		id := d.store.id(uri) or { continue }
 		view := d.store.view(id) or { continue }
 		content := view.text.content
-		if content != parsed.tree.source { continue }
+		if file.disk != none && file.disk != content { continue }
+		if parsed != none && parsed.tree.source != content { continue }
 		mut memo := d.input(view)
+		memo.value.imports = file.imports
+		snapshot := parsed or { continue }
 		old := memo.value.parsed
 		if old != none && old.tree.source == content { continue }
-		memo.value.publish(parsed)
-		memo.value.imports = file.imports
+		memo.value.publish(snapshot)
 	}
 }
 
@@ -249,7 +252,7 @@ fn (mut d Files) header(mut memo FileEntry) !&Tree {
 	return parsed.tree
 }
 
-fn (mut d Files) imports_unchanged(previous Source, view View) !bool {
+pub fn (mut d Files) imports_unchanged(previous Source, view View) !bool {
 	if voidptr(view.text) == voidptr(previous.view.text) { return true }
 	current := d.imports(view)!
 	observed := previous.queries.imports or {
@@ -349,6 +352,10 @@ pub fn (d &Files) len() int {
 	return d.files.len
 }
 
+pub fn (d &Files) cache_limit() uint {
+	return d.parsing.limit
+}
+
 pub fn (mut d Files) budget(bytes uint) {
 	d.parsing.budget(bytes)
 }
@@ -370,7 +377,7 @@ fn (mut d Files) pin(ids map[FileId]bool) {
 	d.pinned = ids
 }
 
-pub fn (mut d Files) trim() []string {
+fn (mut d Files) trim_bodies() {
 	limit := d.parsing.limit
 	for {
 		mut entry := d.bodies.excess(limit) or { break }
@@ -382,9 +389,13 @@ pub fn (mut d Files) trim() []string {
 		mut owner := entry.value.owner
 		owner.remove(entry.value.id)
 	}
+}
+
+pub fn (mut d Files) trim() []string {
+	d.trim_bodies()
 	mut removed := []string{}
 	for {
-		entry := d.recency.excess(limit) or { break }
+		entry := d.recency.excess(d.parsing.limit) or { break }
 		removed << entry.value.view.uri
 		d.release(entry.value.view.id)
 	}
@@ -413,6 +424,7 @@ pub fn (d &Files) outline(uri string, snapshot &text.Snapshot,
 
 pub fn (mut f Files) snapshot(inputs project.ModuleInputs,
 	previous ?&Project) !&Project {
+	f.trim_bodies()
 	mut modules := []Module[Source]{cap: inputs.len}
 	for group in inputs {
 		sources := group.files.map(f.source(f.store.view(it)!)!)

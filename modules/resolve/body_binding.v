@@ -18,7 +18,7 @@ mut:
 
 type ReceiverSlots = []ReceiverSlot
 
-type ReceiverStore = ReceiverSlots | &ReceiverQuery
+type ReceiverStore = ReceiverSlots | &ReceiverQuery | &BoundBody
 
 const bool_type = ValueType.literal(.boolean)
 const int_type = ValueType.literal(.integer)
@@ -26,16 +26,16 @@ const int_type = ValueType.literal(.integer)
 pub fn (w &World) argument_scope(body &Body) ?&Body {
 	file := w.scope(body.owner.file)?
 	context := TypeContext.from(file.index, body.owner)
-	binder := BodyBinder{file, body, context, &ReceiverQuery{}, none, []}
+	scope := ReceiverScope{ FileScope: file }
+	binder := BodyBinder{scope, body, context, &ReceiverQuery{}, []}
 	return binder.scoped().body
 }
 
 struct BodyBinder {
-	FileScope
-	body          &Body
-	context       ?TypeContext
-	values        ReceiverStore
-	instance_args ?&Substitution
+	ReceiverScope
+	body    &Body
+	context ?TypeContext
+	values  ReceiverStore
 mut:
 	elements []?ValueType
 }
@@ -90,24 +90,33 @@ fn (b &BodyBinder) array_override(value ValueType, ref Reference) bool {
 fn (b &BodyBinder) references(template bool, mut out SourceBinder) {
 	body := b.body
 	name := out.name
-	if name != '' && !body.references.any(it.identifier() == name) { return }
 	for id in body.uses() {
 		if b.world.control.checkpoint(id.index) { return }
-		use := body.reference(id)
-		matches := name == '' || use.identifier() == name
+		matches := name == '' || body.reference(id).identifier() == name
 		if !matches && body.inputs.slot(id) == none { continue }
-		target := b.symbol(id)
+		target := b.target(id)
 		if !matches { continue }
-		selection := body.reference_sites.selection(id) or { continue }
-		if target == none && template && !use.unqualified() {
-			cursor := ReferenceCursor{body, id}
-			out.dependent << MemberSite{cursor, selection}
-		}
-		symbol := target or { continue }
-		access := use.occurrence(body)
-		ref := symbol.occurrence(body, access) or { continue }
-		out.sites << NameSite[SymbolReference]{ref, selection}
+		deferred := template && target == none && b.dependent(id)
+		out.reference(ReferenceCursor{body, id}, target, deferred)
 	}
+}
+
+fn (b &BodyBinder) dependent(id ReferenceId) bool {
+	if b.values is &BoundBody { return b.values.open[id.index] }
+	ref := b.body.reference(id)
+	if ref.unqualified() { return false }
+	if ref.kind == .computed {
+		formula := b.body.formula(id) or { return false }
+		operand := b.body.arguments(formula.range)[0] or { return false }
+		value := b.instance(operand) or { return true }
+		return value.head is SymbolId || value.arguments != none
+	}
+	receiver := b.member_receiver(ref) or { return true }
+	if receiver !is ValueType { return true }
+	if ref.kind == .implicit_call && ref.name == 'next' {
+		if receiver.project(.iteration) != none { return false }
+	}
+	return receiver.head is SymbolId || receiver.arguments != none
 }
 
 fn (b &BodyBinder) output(id ReferenceId) ?&ReceiverSlot {
@@ -118,6 +127,7 @@ fn (b &BodyBinder) output(id ReferenceId) ?&ReceiverSlot {
 		return &store.output
 	}
 	slot := b.body.inputs.slot(id)?
+	if store is &BoundBody { return &store.receivers[slot] }
 	slots := store as ReceiverSlots
 	return &slots[slot]
 }
@@ -131,24 +141,29 @@ fn (b &BodyBinder) value(root hir.ValueRoot) ?MemberReceiver {
 	return b.output(id)?.value
 }
 
-fn (b &BodyBinder) symbol(id ReferenceId) ?SymbolId {
-	target := b.target(id)?
-	return if target is SymbolId { target } else { none }
-}
-
 fn (b &BodyBinder) target(id ReferenceId) ?ReferenceTarget {
+	if b.values is &BoundBody { return b.values.targets[id.index] }
 	reference := b.body.reference(id)
-	if reference.kind == .computed {
-		mut slot := b.output(id)?
-		formula := b.body.formula(id)?
-		slot.value = b.compute(formula)
-		return none
-	}
+	if reference.kind.implicit_call() { return b.operation(id)?.target() }
 	if reference.unqualified() { return b.unqualified(id, reference) }
 	receiver := b.member_receiver(reference) or {
 		return b.imported(id, reference)
 	}
-	lookup := b.members(receiver, reference.kind)
+	if receiver is hir.TypeChoices {
+		return b.choices(receiver, reference)
+	}
+	if receiver is TypeReceiver && reference.name == 'unaliased_typ' {
+		mut slot := b.output(id)?
+		base := b.world.representation(receiver.ValueType, .value)?
+		slot.value = MemberReceiver(TypeReceiver{base})
+		return none
+	}
+	if receiver is ReflectedField {
+		mut slot := b.output(id)?
+		slot.value = receiver.property(reference.name)
+		return none
+	}
+	lookup := b.member(reference, receiver)
 	mut selected := MemberSelection{}
 	if members := lookup {
 		selected = members.select(reference.name, .resolve)
@@ -160,7 +175,11 @@ fn (b &BodyBinder) target(id ReferenceId) ?ReferenceTarget {
 	if member := selected.member { return b.bind(id, member) }
 	if selected.fit != .mismatch { return none }
 	members := lookup or { return b.imported(id, reference) }
-	return members.missing(reference)
+	call := members.enum_call(reference) or {
+		return members.missing(reference)
+	}
+	if mut slot := b.output(id) { slot.value = call }
+	return none
 }
 
 fn (b &BodyBinder) collection_call(id ReferenceId, receiver MemberReceiver,
@@ -181,27 +200,26 @@ fn (b &BodyBinder) collection_call(id ReferenceId, receiver MemberReceiver,
 	name := ref.identifier()
 	if layer == .map { return base.map_call(name, decl) }
 	if name in ['first', 'last', 'pop', 'pop_left'] {
-		return TypedCall{base.project(.index), decl, .empty}
+		return TypedCall{base.project(.index), decl, CallForm.empty}
 	}
-	if name in ['clone', 'reverse', 'filter'] {
-		kind := if name == 'filter' { CallInput.predicate } else { .empty }
-		return TypedCall{base.project(.slice), decl, kind}
+	if name in ['clone', 'reverse'] {
+		return TypedCall{base.project(.slice), decl, CallForm.empty}
 	}
 	return match name {
-		'map' { TypedCall{b.mapped_type(id, base), decl, .value} }
-		'sort' { TypedCall{none, decl, .comparison} }
-		'sorted' { TypedCall{base, decl, .comparison} }
-		'sorted_with_compare' { TypedCall{base, decl, .value} }
-		'repeat' { TypedCall{base, decl, .integer} }
-		'any', 'all' { TypedCall{bool_type, decl, .predicate} }
-		'count' { TypedCall{int_type, decl, .predicate} }
+		'filter' { TypedCall{base.project(.slice), decl, bool_type} }
+		'map' { TypedCall{b.mapped_type(id, base), decl, CallForm.value} }
+		'sort' { TypedCall{none, decl, CallForm.comparison} }
+		'sorted' { TypedCall{base, decl, CallForm.comparison} }
+		'sorted_with_compare' { TypedCall{base, decl, CallForm.value} }
+		'repeat' { TypedCall{base, decl, int_type} }
+		'any', 'all' { TypedCall{bool_type, decl, bool_type} }
+		'count' { TypedCall{int_type, decl, bool_type} }
 		else { none }
 	}
 }
 
 fn (b &BodyBinder) mapped_type(id ReferenceId, base ValueType) ?ValueType {
-	inputs := b.body.actuals.get(id)?
-	args := b.body.arguments(inputs.range)
+	args := b.body.call_inputs(id)?
 	if args.len != 1 { return none }
 	source := args[0]
 	if source !is hir.ValueOrigin { return none }
@@ -214,10 +232,26 @@ fn (b &BodyBinder) mapped_type(id ReferenceId, base ValueType) ?ValueType {
 	return ValueType{ ...item, shape: shape }
 }
 
-fn (b &BodyBinder) member(ref Reference) ?MemberLookup {
-	if b.context == none { return none }
-	receiver := b.member_receiver(ref)?
-	return b.members(receiver, ref.kind)
+fn (b &BodyBinder) member(r Reference, at ?MemberReceiver) ?MemberLookup {
+	receiver := at or { b.member_receiver(r)? }
+	lookup := b.members(receiver, r.kind)
+	original := b.narrowed_sum(r) or { return lookup }
+	query := lookup or { return b.members(original, r.kind) }
+	slot := b.world.member_scope(original.nominal()?.owner)?
+	base := MemberBase{slot, original.arguments}
+	return MemberLookup{ ...query, sum: base }
+}
+
+fn (b &BodyBinder) narrowed_sum(ref Reference) ?ValueType {
+	source := ref.operand(b.body)?.source
+	if source !is ValueOrigin { return none }
+	if !source.plain() { return none }
+	value := b.body.reference(source.reference()?)
+	subject := value.refinement?.subject?
+	original := b.value(subject)?.subject_type()?
+	base := b.world.representation(original, .receiver)?
+	if base.nominal()?.kind != .sum_type { return none }
+	return base
 }
 
 fn (b &BodyBinder) member_receiver(ref Reference) ?MemberReceiver {
@@ -226,11 +260,54 @@ fn (b &BodyBinder) member_receiver(ref Reference) ?MemberReceiver {
 		return MemberReceiver(TypeReceiver{typ})
 	}
 	source := ref.operand(b.body)?.source
-	if source is ValueOrigin { return b.projected(source) }
+	if source is ValueOrigin {
+		value := b.projected(source)?
+		if b.body.bounds.len == 0 { return value }
+		return b.constrained(source, value) or { value }
+	}
 	if source !is hir.ArgumentSlot { return none }
 	value := b.formal(source)?
 	record := b.world.representation(value, .initializer)?
 	return MemberReceiver(TypeReceiver{record})
+}
+
+fn (b &BodyBinder) constrained(origin ValueOrigin,
+	value MemberReceiver) ?MemberReceiver {
+	if value !is ValueType { return none }
+	head := value.head
+	if head !is SymbolId { return none }
+	if value.shape.dereferenced().head() != .nominal { return none }
+	site := b.body.reference_range(origin.reference()?)?
+	for i := b.body.bounds.len - 1; i >= 0; i-- {
+		test := b.body.bounds[i]
+		if !test.branch.contains(site) { continue }
+		actual, typ := b.type_test(test) or { continue }
+		if actual.head == value.head { return typ }
+	}
+	return none
+}
+
+fn (b &BodyBinder) choices(types hir.TypeChoices,
+	ref Reference) ?MemberSet {
+	mut symbols := []SymbolId{cap: types.len}
+	for proof in types {
+		typ := b.tested(proof)?
+		members := b.members(typ, ref.kind)?
+		member := members.select(ref.name, .resolve).member?
+		if !symbols.any(it == member.id) { symbols << member.id }
+	}
+	return MemberSet(symbols)
+}
+
+fn (b &BodyBinder) tested(proof hir.TestedType) ?ValueType {
+	expected := b.value(proof.head)?
+	if expected !is TypeReceiver { return none }
+	return ValueType{ ...expected.ValueType, shape: proof.shape }
+}
+
+fn (b &BodyBinder) type_test(test hir.TypeGuard) ?(ValueType, ValueType) {
+	actual := b.value(test.subject)?.subject_type()?
+	return actual, b.tested(test.proof)?
 }
 
 fn (b &BodyBinder) expected(use hir.ReferenceUse) ?ValueType {
@@ -248,10 +325,54 @@ fn (b &BodyBinder) expected_type(expected hir.ExpectedType) ?ValueType {
 	mut typ := match source {
 		hir.ResultSlot { b.result_type(source)? }
 		ValueOrigin { b.instance(source)? }
+		hir.Write { b.value(source.target)?.subject_type()? }
 		hir.ArgumentSlot { b.formal(source)? }
+		hir.FieldIndex { b.field_at(source)?.result(b.world)? }
+		hir.FieldUpdate { b.value(source.receiver)?.subject_type()? }
 	}
 	for _ in 0 .. expected.elements { typ = b.project_type(typ, .index)? }
 	return typ
+}
+
+fn (b &BodyBinder) callback_key(key hir.CollectionKey) CallbackKey {
+	if key is hir.KeyForm { return key }
+	if key is string { return key }
+	at := (key as hir.Span).start
+	site := b.body.reference_sites.at(at) or { return hir.KeyForm.dynamic }
+	return b.constant(site.id) or { return hir.KeyForm.dynamic }
+}
+
+fn (b &BodyBinder) constant(id ReferenceId) ?hir.ItemId {
+	target := b.target(id)?
+	if target !is SymbolId { return none }
+	symbol := target as SymbolId
+	if symbol.kind != .declaration { return none }
+	item := b.world.item(symbol.owner)?
+	if item.kind != .const_declaration { return none }
+	return symbol.owner
+}
+
+fn (b &BodyBinder) value_source(id ReferenceId) ?(ReferenceId, ?int) {
+	if local, source := b.body.binding(id) { return source, local }
+	if b.body.reference(id).kind != .callee { return none }
+	if b.value(id)? !is TypeReceiver { return none }
+	inputs := b.body.call_inputs(id)?
+	if inputs.len != 1 { return none }
+	value := inputs[0]
+	if value !is ValueOrigin { return none }
+	return value.reference()?, none
+}
+
+fn (b &BodyBinder) field_at(slot hir.FieldIndex) ?BoundDefinition {
+	receiver := b.value(slot.receiver)?
+	if receiver !is TypeReceiver { return none }
+	typ := b.world.representation(receiver.ValueType, .initializer)?
+	root := b.world.member_scope(typ.nominal()?.owner)?
+	names := b.world.scope_names(root)?
+	entry := names.variants[slot.index] or { return none }
+	member := entry.definition
+	if !names.complete || member.kind != .field { return none }
+	return BoundDefinition{member, typ.arguments}
 }
 
 fn (b &BodyBinder) result_type(slot hir.ResultSlot) ?ValueType {
@@ -272,9 +393,14 @@ fn (b &BodyBinder) formal(slot hir.ArgumentSlot) ?ValueType {
 	callee := b.projected(slot.callee)?
 	if callee is TypedCall {
 		if slot.index != 0 { return none }
-		if callee.input == .integer { return int_type }
-		if callee.input !in [.predicate, .comparison] { return none }
-		return bool_type
+		input := callee.input
+		if input is ValueType { return input }
+		if input as CallForm == .comparison { return bool_type }
+		return none
+	}
+	if callee is TypeReceiver {
+		if slot.index != 0 { return none }
+		return b.world.interface_type(callee.ValueType)
 	}
 	if callee !is Callable { return none }
 	params := callee.parameters(b.world)?
@@ -289,8 +415,7 @@ fn (b &BodyBinder) formal(slot hir.ArgumentSlot) ?ValueType {
 fn (b &BodyBinder) copy_parameter(slot hir.ArgumentSlot,
 	params Parameters) ?ValueType {
 	id := slot.callee.reference()?
-	inputs := b.body.actuals.get(id)?
-	args := b.body.arguments(inputs.range)
+	args := b.body.call_inputs(id)?
 	if args.len != 2 { return none }
 	dst := b.world.representation(b.instance(args[0])?, .receiver)?
 	array := dst.project(.slice) or { return params.type_at(slot.index) }
@@ -340,31 +465,47 @@ fn (b &BodyBinder) unqualified(id ReferenceId,
 	visible := if original == local { target } else { local.symbol(body.owner) }
 	mut slot := b.output(id) or { return visible }
 	if target.kind == .parameter {
-		shape := body.annotation(id)
-		args := b.instance_args
-		typ := ValueType.parameter(target, shape, args) or { return visible }
-		slot.value = MemberReceiver(TypeReceiver{typ})
+		slot.value = b.type_arg(id, target)
 		return visible
 	}
 	origin := body.types.get(original) or { return visible }
 	projected := b.projected(origin) or { return visible }
 	slot.value = match projected {
 		TypeReceiver, CallResults { return visible }
-		ValueType { MemberReceiver(b.refined(reference, projected)) }
+		ValueType { b.refined(reference, projected) }
 		else { projected }
 	}
 	return visible
 }
 
-fn (b &BodyBinder) refined(ref Reference, value ValueType) ValueType {
-	proof := ref.refinement or { return value }
-	if id := proof.call {
+fn (b &BodyBinder) type_arg(id ReferenceId, sym SymbolId) ?MemberReceiver {
+	shape := b.body.annotation(id)
+	mut typ := ValueType{ head: sym, shape: shape }
+	if args := b.instance_args {
+		name := b.body.reference(id).name
+		slot := args.names.index(name)
+		if slot >= 0 { typ = args.apply(slot, shape)? }
+	}
+	return TypeReceiver{typ}
+}
+
+fn (b &BodyBinder) refined(ref Reference, value ValueType) MemberReceiver {
+	refinement := ref.refinement or { return value }
+	if id := refinement.call {
 		source := b.value(id) or { return value }
 		call := source.callable() or { return value }
 		if !call.diverges { return value }
 	}
-	if origin := proof.value {
-		actual := b.instance(origin) or { return value }
+	proof := refinement.proof
+	if proof != none && proof is hir.TypeChoices {
+		if proof.all(b.tested(it) != none) { return proof }
+		return value
+	}
+	if proof != none && proof is hir.TestedType {
+		return b.tested(proof) or { value }
+	}
+	if proof != none && proof is ValueOrigin {
+		actual := b.instance(proof) or { return value }
 		if actual.shape.head() == .optional { return value }
 	}
 	return b.project_type(value, .option) or { value }
@@ -395,6 +536,79 @@ fn (b &BodyBinder) projected(origin ValueOrigin) ?MemberReceiver {
 	return projected
 }
 
+fn (b &BodyBinder) operation(id ReferenceId) ?OperatorCalls {
+	ref := b.body.reference(id)
+	if ref.kind == .computed { return b.calculation(id) }
+	if ref.kind == .element_call { return b.comparison(ref) }
+	value := b.member_receiver(ref)?
+	if value !is ValueType { return none }
+	if ref.name != 'next' { return [b.implicit(value, ref.name)?] }
+	base := b.world.representation(value, .receiver)?
+	if element := base.project(.iteration) {
+		mut slot := b.output(id)?
+		slot.value = MemberReceiver(element)
+		return none
+	}
+	method := b.implicit(value, 'next')?
+	result := method.result(b.world)?
+	element := result.project(.option)?
+	if mut slot := b.output(id) { slot.value = MemberReceiver(element) }
+	return [method]
+}
+
+fn (b &BodyBinder) calculation(id ReferenceId) ?OperatorCalls {
+	formula := b.body.formula(id)?
+	calls := b.infix(formula) or {
+		mut slot := b.output(id)?
+		slot.value = b.compute(formula)
+		return none
+	}
+	if mut slot := b.output(id) {
+		typ := calls[0].result(b.world)?
+		slot.value = MemberReceiver(typ)
+	}
+	return calls
+}
+
+fn (b &BodyBinder) comparison(ref Reference) ?OperatorCalls {
+	source := ref.operand(b.body)?.source
+	if source !is ValueOrigin { return none }
+	call := b.body.reference(source.reference()?)
+	receiver := b.member_receiver(call)?
+	if receiver !is ValueType { return none }
+	if b.array_override(receiver, call) { return none }
+	element := b.array_element(receiver)?
+	if ref.name == '==' {
+		return Equality.resolve(b.ReceiverScope, element)
+	}
+	return [b.implicit(element, ref.name)?]
+}
+
+fn (b &BodyBinder) array_element(value ValueType) ?ValueType {
+	base := b.world.representation(value, .receiver)?
+	if base.shape.head() !in [.array, .fixed_array] { return none }
+	return base.project(.index)
+}
+
+fn (b &BodyBinder) infix(formula hir.Formula) ?OperatorCalls {
+	op := formula.op
+	if op !is hir.Infix { return none }
+	operands := b.body.arguments(formula.range)
+	if operands.len != 2 { return none }
+	left := b.instance(operands[0])?
+	if left.head is string { return none }
+	right := b.instance(operands[1])?
+	if op == 'in' {
+		if !left.same(b.array_element(right)?) { return none }
+		return Equality.resolve(b.ReceiverScope, left)
+	}
+	if !left.same(right) { return none }
+	if op != '==' { return [b.implicit(left, op)?] }
+	shape := left.shape.dereferenced()
+	value := ValueType{ ...left, shape: shape }
+	return Equality.resolve(b.ReceiverScope, value)
+}
+
 fn (b &BodyBinder) compute(formula hir.Formula) ?MemberReceiver {
 	inputs := b.body.arguments(formula.range)
 	op := formula.op
@@ -406,7 +620,11 @@ fn (b &BodyBinder) compute(formula hir.Formula) ?MemberReceiver {
 		tuple := results as CallResults
 		if tuple.layer != .nominal { return none }
 		hint := tuple.types.at(op)?
-		return MemberReceiver(tuple.env.instantiate(hint)?)
+		env := TypeEnvironment{tuple.TypeInstance, b.world, none}
+		return MemberReceiver(env.instantiate(hint)?)
+	}
+	if op is hir.Operator && op == .reflected {
+		return ReflectedField.project(b, inputs)
 	}
 	choice := op is hir.Operator && op == .choice
 	mut head := ?MemberReceiver(none)
@@ -419,7 +637,7 @@ fn (b &BodyBinder) compute(formula hir.Formula) ?MemberReceiver {
 		value := projected or { continue }
 		if value is hir.Never && choice { continue }
 		if value !is ValueType && value !is CallResults { return none }
-		if head != none && !head.agrees(value) { return none }
+		if head != none && !head.agrees(value, b.world) { return none }
 		if head == none { head = value }
 	}
 	if !complete { return none }
@@ -462,6 +680,10 @@ fn (b &BodyBinder) namespace(reference Reference) ?ModuleName {
 fn (b &BodyBinder) imported(id ReferenceId, ref Reference) ?ReferenceTarget {
 	module_name := b.namespace(ref)?
 	found := module_name.member(b.world, ref.identifier())
+	if found is Prototypes {
+		b.declaration(id, found.Definition, ref.kind)?
+		return found.targets
+	}
 	if found == missing_name && ref.name != '' {
 		return MissingExport{module_name.name}
 	}
@@ -477,11 +699,16 @@ fn (b &BodyBinder) module_target(id ReferenceId,
 	if name in ['', '_'] { return none }
 	kind := reference.kind
 	builtin := TypeClass.builtin(name) != none
-	if builtin && kind in [.type_name, .signature_type, .callee] {
+	if builtin && kind in [.type_name, .signature_type, .callee, .value] {
 		mut slot := b.output(id)?
 		typ := ValueType{ head: name, shape: b.body.annotation(id) }
 		slot.value = b.type_receiver(id, typ)
 		return none
+	}
+	if symbol := context.receiver_symbol(name, b.FileScope) {
+		mut slot := b.output(id) or { return symbol }
+		slot.value = b.type_arg(id, symbol)
+		return symbol
 	}
 	found := b.FileScope.unqualified(name)
 	if found is Definition && found.kind == .global {
@@ -539,9 +766,9 @@ fn (b &BodyBinder) receiver(id ReferenceId, target BoundDefinition) ?MemberRecei
 fn (b &BodyBinder) type_receiver(id ReferenceId,
 	typ ValueType) ?MemberReceiver {
 	if b.body.reference(id).kind == .callee {
-		actual := b.body.actuals.get(id)?
-		if actual.range.end - actual.range.start != 1 { return none }
-		arg := b.body.arguments(actual.range)[0]
+		values := b.body.call_inputs(id)?
+		if values.len != 1 { return none }
+		arg := values[0]
 		contextual := arg is hir.InputKind && arg == .contextual
 		if contextual && typ.head is string { return none }
 	}

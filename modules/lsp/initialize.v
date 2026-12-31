@@ -183,6 +183,7 @@ pub struct SyncCapabilities {
 
 pub struct ClientCapabilities {
 pub:
+	window        WindowCapabilities
 	workspace     WorkspaceCapabilities
 	general       ?GeneralCapabilities
 	text_document TextDocumentCapabilities @[json: 'textDocument']

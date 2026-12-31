@@ -1,7 +1,12 @@
 module resolve
 
 import modules.ast { FieldArgument }
-import modules.hir { Body, ReferenceId, Span, SymbolId }
+import modules.hir {
+	Body,
+	ReferenceId,
+	Span,
+	SymbolId,
+}
 
 @[noinit]
 pub struct ReferenceCursor {
@@ -15,27 +20,12 @@ pub fn ReferenceCursor.at(body &Body, offset int) ?ReferenceCursor {
 	return ReferenceCursor{body, site.id}
 }
 
-pub fn ReferenceCursor.call(body &Body, id ReferenceId,
-	name string) ?ReferenceCursor {
-	ref := body.references[id.index] or { return none }
-	if ref.kind != .callee || ref.identifier() != name { return none }
-	return ReferenceCursor{body, id}
-}
-
-fn (s ReferenceCursor) binder(file FileScope, args ?&Substitution,
-	edit ?FieldArgument) BodyBinder {
+fn (s ReferenceCursor) bind(at FileScope, edit ?FieldArgument) BodyBinder {
 	query := &ReceiverQuery{ focus: s.id, edit: edit }
-	context := TypeContext.from(file.index, s.body.owner)
-	binder := BodyBinder{file, s.body, context, query, args, []}
+	context := TypeContext.from(at.index, s.body.owner)
+	scope := ReceiverScope{ FileScope: at }
+	binder := BodyBinder{scope, s.body, context, query, []}
 	return binder.scoped()
-}
-
-pub fn (at ReferenceCursor) callable(world &World,
-	args ?&Substitution) ?Callable {
-	if at.body.reference(at.id).kind != .callee { return none }
-	at.body.actuals.get(at.id)?
-	file := world.scope(at.body.owner.file)?
-	return at.binder(file, args, none).value(at.id)?.callable()
 }
 
 fn (s ReferenceCursor) parameter(entry hir.LocalEntry, name hir.TypeName,
@@ -49,16 +39,23 @@ fn (s ReferenceCursor) parameter(entry hir.LocalEntry, name hir.TypeName,
 	return ValueType.parameter(symbol, name.shape, env.substitution)
 }
 
+type MemberSet = []SymbolId
+
 @[noinit]
 pub struct MemberSite {
 	ReferenceCursor
 pub:
 	selection Span
+	targets   []SymbolId
 }
 
-pub fn (s MemberSite) symbol(world &World, args &Substitution) ?SymbolId {
-	file := world.scope(s.body.owner.file)?
-	return s.binder(file, args, none).symbol(s.id)
+fn (site MemberSite) external(mut uses []BoundUse) {
+	file := site.body.owner.file
+	kind := site.body.reference(site.id).occurrence(site.body)
+	use := hir.Occurrence{file, site.selection, kind}
+	for id in site.targets {
+		if id.owner.file != file { uses << BoundUse{id, use} }
+	}
 }
 
 struct ReceiverQuery {

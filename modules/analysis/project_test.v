@@ -1228,7 +1228,7 @@ fn test_aggregate_queries_own_inputs_across_interactive_project_switches() {
 	target := projects.project(store.view(dep)!)!
 	declaration := target.definition(dep, 7) or { panic('local declaration') }
 	assert declaration.target.symbol == expected
-	inputs := workspace.groups[0].inputs(store)!
+	inputs := workspace.groups.inputs(store)![0]
 	current := projects.workspace(inputs, local)!
 	updated := current.definition(app, offset) or { panic('aggregate after') }
 	assert updated.target.symbol == expected
@@ -1285,7 +1285,7 @@ fn test_cold_file_eviction_preserves_unrelated_workspace_queries() {
 	files.parse(store.view(cold)!, .file)!
 	files.budget(0)
 	assert projects.trim() == [uri]
-	inputs := workspace.groups[0].inputs(store)!
+	inputs := workspace.groups.inputs(store)![0]
 	retained := projects.workspace(inputs, previous)!
 	assert voidptr(retained) == voidptr(loaded)
 	assert retained.definition(id, point)? == expected
@@ -1413,4 +1413,67 @@ fn test_source_overrides_are_stable_across_input_and_cache_order() {
 	conflict := Module[FileId]{'lib', [plain, other, site]}
 	ambiguous := files.snapshot([conflict], current)!
 	assert ambiguous.definition(site, point) == none
+}
+
+fn test_member_queries_share_checked_bodies_until_eviction() {
+	code := [
+		'struct User {}',
+		'fn (x User) touch() {}',
+		'fn visit[T](x T) { x.touch() }',
+		'fn run() { visit(User{}) }',
+	].join('\n')
+	mut store := &Store{}
+	id := store.open('untitled:shared-body', 1, code)!
+	view := store.view(id)!
+	mut files := Files.new(store)
+	mut projects := Projects.new(files)
+	mut model := projects.project(view)!
+	source := model.source(id)?
+	point := code.index('touch')?
+	call := code.last_index('touch')?
+	key := source.query_id(Span{call, call})!
+	run := code.index('visit(User')?
+	root := source.query_id(Span{run, run})!
+	mut plan := ReferencePlan.new(source.declaration_at(point)?)
+	plan.dispatch(model)!
+	known := source.evaluated(root)?
+	assert files.check(view, model)!.issues.len == 0
+	assert voidptr(source.evaluated(root)?) == voidptr(known)
+	base := source.evaluated(key)?
+	assert model.definition(id, call)?.target.selection.start == point
+	assert model.references(id, point).items.len == 2
+	assert voidptr(source.evaluated(key)?) == voidptr(base)
+	index := model.dispatches.cached(model.world, id)?
+	core := model.dispatches.trim_results(max_u32)
+	group := Module[FileId]{'app', [id]}
+	peer := projects.workspace([group], model)!
+	mut second := ReferencePlan.new(source.declaration_at(point)?)
+	second.dispatch(peer)!
+	assert model.dispatches.trim_calls(max_u32) > 0
+	assert peer.dispatches.trim_calls(max_u32) > 0
+	files.budget(core + peer.dispatches.trim_results(max_u32))
+	projects.trim()
+	assert peer.dispatches.cached(peer.world, id) != none
+	assert peer.dispatches.trim_calls(max_u32) == 0
+	retained := model.dispatches.cached(model.world, id)?
+	assert voidptr(retained) == voidptr(index)
+	assert model.dispatches.trim_calls(max_u32) == 0
+	files.budget(0)
+	projects.trim()
+	assert source.evaluated(key) == none
+	assert model.occurrences == none
+	assert model.world.trim(max_u32) == 0
+	assert model.dispatches.cached(model.world, id) == none
+	assert model.definition(id, call)?.target.selection.start == point
+}
+
+fn test_plain_member_references_do_not_build_an_interface_index() {
+	method := 'fn (x Disk) entries() {}'
+	other := 'fn use[T](y T) { label := "entries"\nprintln(label) }'
+	call := 'fn f() { Disk{}.entries() }'
+	source := ['struct Disk {}', method, other, call].join('\n')
+	mut model, id := ProjectModel.single(source)!
+	point := source.index('entries')?
+	assert model.references(id, point).items.len == 2
+	assert model.dispatches.cached(model.world, id) == none
 }

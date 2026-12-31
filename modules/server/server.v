@@ -92,6 +92,7 @@ fn (mut s Server) maintain(mut messages Mailbox) ! {
 	publications := d.publications(version)
 	changed := s.indexed != ?WorkspaceVersion(version)
 	warm := changed && d.folders.paths.len > 0
+	if !warm { s.session.progress.finish(mut s.Outbox)! }
 	if !warm && publications == none { return }
 	token := messages.idle() or { return }
 	d.files.cancel_with(token)
@@ -99,12 +100,18 @@ fn (mut s Server) maintain(mut messages Mailbox) ! {
 	if mut publisher := publications {
 		publisher.update(mut d, mut s.Outbox)!
 	}
-	if !warm || token.cancelled() { return }
+	if !warm { return }
+	if token.cancelled() { return }
+	d.indexing = s.session.progress.reporter(&s.Outbox) or { return }
+	defer { d.indexing = IndexReporter{} }
 	s.session.prime_workspace() or {
+		if err is ProgressPending { return }
+		if failure := s.failure { return failure }
 		if token.cancelled() { return }
 		log := LogMessage{ message: 'workspace indexing: ${err}' }
 		s.send(Notification.packet('window/logMessage', log))!
 	}
+	s.session.progress.finish(mut s.Outbox)!
 	s.indexed = version
 }
 

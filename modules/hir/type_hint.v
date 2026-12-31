@@ -45,6 +45,10 @@ pub:
 	arguments &TypeArguments = no_arguments
 }
 
+pub fn TypeHint.parse(typ ast.TypeRef) ?TypeHint {
+	return TypeHint.from(ShapedType.lower(typ, LayerKind.nominal)?)
+}
+
 fn TypeHint.from(typ ShapedType) ?TypeHint {
 	name := TypeName.from(typ)?
 	walk := typ.head.arguments or { return TypeHint{ TypeName: name } }
@@ -151,7 +155,7 @@ fn (mut t TypeTemplates) declaration(node Element) ?DeclarationType {
 		return DeclarationType(ConstantType.read(node)?)
 	}
 	match node.kind {
-		.global_binding {}
+		.global_binding, .foreign_function {}
 		.field_declaration, .function_declaration, .sum_variant {}
 		.interface_method, .type_declaration, .embedded_type {}
 		else { return none }
@@ -160,15 +164,10 @@ fn (mut t TypeTemplates) declaration(node Element) ?DeclarationType {
 		if node.kind != .global_binding { return none }
 		return DeclarationType(ConstantType.read(node)?)
 	}
-	if node.kind in [.function_declaration, .interface_method] {
-		return t.returns(inner)
-	}
+	if ast.Function.cast(node) != none { return t.returns(inner) }
 	hint := t.template(inner)?
 	restricted := node.kind in [.type_declaration, .embedded_type]
 	if !restricted { return DeclarationType(hint) }
-	applied := node.kind == .embedded_type && hint.arguments.arity > 0
-	container := hint.shape.head() in [.array, .fixed_array, .map]
-	if applied && !container { return none }
 	for layer in hint.shape {
 		if layer.kind() == .fallible { return none }
 	}
@@ -178,8 +177,7 @@ fn (mut t TypeTemplates) declaration(node Element) ?DeclarationType {
 fn (mut t TypeTemplates) template(typ ast.TypeRef) ?&TypeHint {
 	key := typ.syntax.borrowed_text()
 	if known := t.hints[key] { return known }
-	shaped := ShapedType.lower(typ, LayerKind.nominal)?
-	hint := TypeHint.from(shaped)?
+	hint := TypeHint.parse(typ)?
 	t.hints[key] = &hint
 	return &hint
 }
@@ -254,10 +252,13 @@ pub fn TypeClass.builtin(name string) ?TypeClass {
 	}
 }
 
-struct ShapedType {
-	head  NominalHead
+pub struct Shaped[T] {
+pub:
+	head  T
 	shape TypeShape
 }
+
+type ShapedType = Shaped[NominalHead]
 
 fn ShapedType.lower(typ ast.TypeRef, outer TypeLayer) ?ShapedType {
 	mut node := typ
@@ -279,7 +280,7 @@ fn ShapedType.constructed(node Element) ?ShapedType {
 			return ShapedType{head, nominal_shape}
 		}
 		.array_initializer { outer = TypeLayer.array(node)? }
-		.map_expression {}
+		.map_expression, .cast_expression {}
 		else { return none }
 	}
 	inner := Children.new[ast.TypeRef](node).first()?
@@ -294,6 +295,9 @@ fn ShapedType.argument(argument Element) ?ShapedType {
 		if parts.token()?.token != .ampersand { return none }
 		shape = shape.project(.address)?
 		node = parts.only_node()?
+	}
+	if node.kind == .type_expression {
+		node = node.children().only_node()?
 	}
 	if typ := ast.TypeRef.cast(node) {
 		inner := ShapedType.lower(typ, LayerKind.nominal)?

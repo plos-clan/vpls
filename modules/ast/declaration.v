@@ -26,6 +26,9 @@ pub fn (kind DeclarationKind) member_name(spelling string) string {
 
 pub fn DeclarationKind.of(node Element) ?DeclarationKind {
 	kind := DeclarationKind.from(node.kind)?
+	if kind == .type_alias && node.lookup(.sum_type) != none {
+		return .sum_type
+	}
 	if kind != .function { return kind }
 	if node.lookup(.receiver) != none { return .method }
 	return if StaticMethod.cast(node) != none { .method } else { kind }

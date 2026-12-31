@@ -24,26 +24,26 @@ struct AssignedValues {
 	values Walk
 	scope  ScopeId
 	first  int
-	check  bool
+	end    int
 	width  int
 }
 
 type FrameAction = ReferenceKind
-	| ReferenceUse
+	| FieldInputs
 	| Patterns
 	| &BranchResult
 	| ElementContext
 
 struct BodyFrame {
+mut:
 	action FrameAction = ReferenceKind.value
 	scope  ScopeId
-mut:
-	walk Walk
+	walk   Walk
 }
 
 fn BodyFrame.region(node Element, scope ScopeId) BodyFrame {
 	walk := match node.kind {
-		.root, .block { node.children() }
+		.root, .block, .comptime_block { node.children() }
 		else { Walk.single(node) }
 	}
 	return BodyFrame{ scope: scope, walk: walk }
@@ -56,16 +56,23 @@ const initializers = [
 	.embedded_type,
 ]!
 
+pub enum BodyMode {
+	bindings
+	diagnostics
+	checked
+}
+
 pub struct BodyLowering {
 	BodyDetails
-	check_types bool
 pub:
 	control Control
 pub mut:
-	checks []TypeCheck
+	mode BodyMode
 mut:
-	guards          []OptionGuard
-	writes          map[int]AssignmentValue
+	checks          []TypeCheck
+	keys            SparseMap[ReferenceId, CollectionKey]
+	guards          []Guard
+	writes          map[int]TypeCheck
 	argument_sites  []NameSite[ScopeId]
 	local_spans     []NameSite[LocalId]
 	reference_spans []NameSite[ReferenceId]
@@ -76,10 +83,6 @@ mut:
 	value_steps     []ValueStep
 	calls           []CallInputs
 	binding_values  []ValueInput
-}
-
-pub fn BodyLowering.checking(control Control) BodyLowering {
-	return BodyLowering{ check_types: true, control: control }
 }
 
 fn (mut l BodyLowering) declarations(node Element,
@@ -143,15 +146,13 @@ fn (mut l BodyLowering) visit(node Element, scope ScopeId,
 		return
 	}
 	match node.kind {
-		.if_expression { l.conditional(node, scope, none) }
+		.if_expression, .comptime_if { l.conditional(node, scope, none) }
 		.named_type, .qualified_type { l.reference(node, scope, .type_name) }
+		.generic_type { l.generic_type(node, scope) }
 		.expression_statement { l.statement(node, scope) }
 		.comptime_for { l.reflection_loop(node, scope) }
-		.comptime_if { l.conditional_regions(node, scope) }
-		.comptime_block, .block, .for_statement {
-			l.children(node, l.scope(scope), .value)
-		}
-		.match_expression, .binary_expression { l.match_subject(node, scope) }
+		.comptime_block, .block, .for_statement { l.block(node, scope) }
+		.match_expression { l.match_subject(node, scope) }
 		.return_statement { l.return_value(node, scope) }
 		.sql_statement, .sql_clause { l.sql_region(node, scope) }
 		.select_branch { l.select_arm(node, scope) }
@@ -168,7 +169,7 @@ fn (mut l BodyLowering) visit(node Element, scope ScopeId,
 		.interface_declaration {
 			l.type_scope(node, scope)
 		}
-		.sql_expression, .sql_body, .comptime_member,
+		.sql_expression, .sql_body,
 		.select_expression, .select_body, .lock_expression,
 		.lock_clause, .asm_expression, .asm_inputs, .asm_outputs,
 		.member_list, .member_section, .field_declaration,
@@ -177,7 +178,7 @@ fn (mut l BodyLowering) visit(node Element, scope ScopeId,
 		.type_expression, .channel_expression, .defer_statement,
 		.assert_statement, .unsafe_expression, .labeled_statement,
 		.condition_clause, .for_clause, .range_expression, .guard_binding,
-		.cast_expression, .type_test_expression, .match_body,
+		.type_test_expression, .match_body,
 		.match_pattern, .match_patterns, .expression_list,
 		.update_expression, .string_expression,
 		.interpolation, .construction_body, .field_initializer,
@@ -249,9 +250,12 @@ fn (mut l BodyLowering) traverse(mut frame BodyFrame) {
 		action.yield_value(node, scope, mut l)
 		return
 	}
+	if mut frame.action is FieldInputs {
+		frame.action.visit(node, scope, mut l)
+		return
+	}
 	match action {
 		ReferenceKind { l.visit(node, scope, action) }
-		ReferenceUse { l.field(node, scope, action) }
 		Patterns, ElementContext { action.visit(node, scope, mut l) }
 		else {}
 	}
@@ -267,7 +271,6 @@ fn (mut l BodyLowering) statement(node Element, scope ScopeId) {
 
 fn (mut l BodyLowering) assignment(node Element, scope ScopeId) {
 	stmt := Assignment.cast(node) or { return }
-	check := stmt.mode == .parallel
 	layout := stmt.layout(l.control) or {
 		reads := BodyFrame{ scope: scope, walk: stmt.values }
 		targets := stmt.targets.Walk
@@ -277,9 +280,11 @@ fn (mut l BodyLowering) assignment(node Element, scope ScopeId) {
 		return
 	}
 	first := l.binding_values.len
-	group := AssignedValues{stmt.values, scope, first, check, layout.width}
+	end := if stmt.mode == .parallel { node.end } else { 0 }
+	group := AssignedValues{stmt.values, scope, first, end, layout.width}
 	l.frames << group
-	l.read_values(stmt.targets.Walk, scope, role: .write)
+	call := ImplicitCall.assignment(stmt.operator)
+	l.read_values(stmt.targets.Walk, scope, role: .write, implicit: call)
 }
 
 fn (mut l BodyLowering) assign_values(group AssignedValues) {
@@ -294,15 +299,20 @@ fn (mut l BodyLowering) assign_values(group AssignedValues) {
 	}
 	for slot in group.first .. l.binding_values.len {
 		value := values.node() or { break }
-		typ := l.binding_values[slot]
-		needed := group.check || ast.Selector.implicit(value) != none
-		if needed && typ is ValueOrigin {
-			l.expected_value(value, scope, source: typ)
-			continue
-		}
-		l.value(value, scope)
+		group.assign(l.binding_values[slot], value, mut l)
 	}
 	l.binding_values.trim(group.first)
+}
+
+fn (g AssignedValues) assign(target ValueInput, value Element,
+	mut lowering BodyLowering) {
+	plain := g.end == 0 && ast.Selector.implicit(value) == none
+	if plain || target !is ValueOrigin {
+		lowering.value(value, g.scope)
+		return
+	}
+	expected := (target as ValueOrigin).destination(g.end)
+	lowering.expected_value(value, g.scope, expected)
 }
 
 fn (mut l BodyLowering) argument(node Element, scope ScopeId) {
@@ -331,11 +341,7 @@ fn (mut l BodyLowering) initializer(node Element, scope ScopeId) {
 	for _ in 0 .. layout.offset {
 		l.binding_values << InputKind.unknown
 	}
-	use := match kind {
-		.iterator { ValueUse.iteration }
-		.guard { ValueUse.unwrap }
-		else { ValueUse.identity }
-	}
+	use := if kind == .guard { ValueUse.unwrap } else { .identity }
 	if layout.width > 1 {
 		value := stmt.values.only_node() or { return }
 		slots := Span{group.first, group.first + layout.width}
@@ -343,7 +349,8 @@ fn (mut l BodyLowering) initializer(node Element, scope ScopeId) {
 		l.value(value, origin, sink: results, use: use)
 		return
 	}
-	l.read_values(stmt.values, origin, use: use)
+	call := ImplicitCall.assignment(stmt.operator)
+	l.read_values(stmt.values, origin, use: use, implicit: call)
 }
 
 fn (mut l BodyLowering) read_values(inputs Walk, scope ScopeId,
@@ -351,10 +358,6 @@ fn (mut l BodyLowering) read_values(inputs Walk, scope ScopeId,
 	mut values := inputs
 	for {
 		value := values.node() or { break }
-		if atom := l.atom(value, scope, mode.role) {
-			l.binding_values << l.project(atom, mode.use)
-			continue
-		}
 		slot := BindingSlot(l.binding_values.len)
 		l.binding_values << InputKind.unknown
 		l.value(value, scope, ValueRequest{ ...mode, sink: slot })
@@ -395,7 +398,6 @@ fn (mut l BodyLowering) reset(region Element) {
 	l.value_steps.clear()
 	l.calls.clear()
 	l.binding_values.clear()
-	l.checks.clear()
 	l.guards.clear()
 	l.writes.clear()
 }
@@ -419,11 +421,25 @@ pub fn (mut l BodyLowering) body(node Element, owner ItemId) ?&Body {
 		l.arguments(callable, root_scope, root_scope)
 	}
 	if !l.run(region) { return none }
-	return l.build(owner, Span{region.start, region.end})
+	return l.build(node, owner, Span{region.start, region.end})
 }
 
-fn (mut l BodyLowering) build(owner ItemId, range Span) &Body {
-	l.scopes.index_subtrees()
+fn (mut l BodyLowering) effects(node Element, body &Body) ?&BodyEffects {
+	if l.mode == .bindings { return none }
+	mut table := ?&Callbacks(none)
+	if l.mode == .checked {
+		l.checks.sort(a.range.end < b.range.end)
+		table = body.callbacks(node)
+	}
+	result := &BodyEffects{l.keys, l.checks, table}
+	l.checks = []TypeCheck{}
+	l.keys = SparseMap[ReferenceId, CollectionKey]{}
+	return result
+}
+
+fn (mut l BodyLowering) build(node Element, owner ItemId,
+	range Span) &Body {
+	l.scopes.index_subtrees(mut l.joins)
 	references := SiteRanges.indexed(mut l.reference_spans)
 	NameSite.order(mut l.argument_sites)
 	mut calls := []ReferenceId{cap: l.argument_sites.len}
@@ -443,6 +459,8 @@ fn (mut l BodyLowering) build(owner ItemId, range Span) &Body {
 	}
 	body.bind_captures()
 	for guard in l.guards { l.apply(guard, mut body) }
-	body = Body{ ...body, inputs: l.required.resolve(&l.BodyDetails) }
+	inputs := l.required.resolve(&l.BodyDetails)
+	effects := l.effects(node, &body)
+	body = Body{ ...body, inputs: inputs, effects: effects }
 	return &body
 }

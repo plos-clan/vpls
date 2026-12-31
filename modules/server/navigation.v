@@ -1,10 +1,16 @@
 module server
 
-import modules.hir { DefinitionLink, Span, Occurrences }
+import modules.hir {
+	DefinitionLink,
+	DefinitionTarget,
+	SymbolId,
+	Occurrences,
+	Span,
+}
 import modules.analysis {
 	CallDirection,
 	CallHierarchy,
-	Destination,
+	Declaration,
 	Project,
 	Source,
 }
@@ -53,7 +59,7 @@ fn (p DocumentPosition) occurrences(file ?FileId) !Occurrences {
 		return local.site.occurrences(control)!.Occurrences
 	}
 	at := p.resolve()!
-	if file != none && p.index().surface.templates.len == 0 {
+	if file != none && !p.index().surface.has_templates {
 		site := at.site(.symbol) or { return hir.no_occurrences }
 		return at.project.usages(site, file)
 	}
@@ -67,26 +73,33 @@ fn (p DocumentPosition) origin[T](span Span) !Range {
 	return Range{}
 }
 
-fn (p DocumentPosition) locate[T](hit Destination, origin Range) !T {
-	source := hit.source
-	uri := source.view.uri
-	selection := source.range(hit.selection, p.documents.encoding)!
+fn (d &Documents) declaration(id SymbolId) !Declaration {
+	view := d.project_view(id.owner.file)!
+	mut files := d.files
+	source := files.source(view)!
+	return source.declaration(id) or { return stale_target }
+}
+
+fn (d &Documents) locate[T](hit DefinitionTarget, origin Range) !T {
+	view := d.project_view(hit.symbol.owner.file)!
+	enc := d.encoding
+	text := view.text
+	name := hit.selection
+	selection := text.range(name.start, name.end, enc)!
 	$if T is lsp.LocationLink {
+		span := hit.range
 		mut full := selection
-		if hit.range != hit.selection {
-			full = source.range(hit.range, p.documents.encoding)!
-		}
-		return T{origin, uri, full, selection}
+		if span != name { full = text.range(span.start, span.end, enc)! }
+		return T{origin, view.uri, full, selection}
 	} $else {
-		return T{uri, selection}
+		return T{view.uri, selection}
 	}
 }
 
-fn (p DocumentPosition) single[T](link DefinitionLink,
-	to Source) !Payload {
-	hit := Destination{link.target, to}
+fn (p DocumentPosition) single[T](link DefinitionLink) !Payload {
 	origin := p.origin[T](link.source)!
-	return Payload.from([p.locate[T](hit, origin)!]!)
+	hit := p.documents.locate[T](link.target, origin)!
+	return Payload.from([hit]!)
 }
 
 fn DocumentPosition.navigate(mut s Session, call Call) !Payload {
@@ -106,54 +119,23 @@ fn DocumentPosition.navigate(mut s Session, call Call) !Payload {
 
 fn (point DocumentPosition) find[T](kind Lookup) !Payload {
 	if kind == .implementation {
-		hits := point.implementations[T]()!
+		at := point.resolve()!
+		hits := at.implementations[T]()!
 		return Payload.from(hits)
 	}
-	if kind == .symbol {
-		if local := point.local_binding() {
-			return point.single[T](local.link, point.Source)
-		}
-	}
+	local := if kind == .symbol { point.local_binding() } else { none }
+	if local != none { return point.single[T](local.link) }
 	at := point.resolve()!
 	site := at.site(kind) or { return Payload{} }
-	if site is DefinitionLink {
-		file := site.target.symbol.owner.file
-		source := at.project.source(file) or { return Payload{} }
-		return point.single[T](site, source)
-	}
+	if site is DefinitionLink { return point.single[T](site) }
 	target := at.target(site) or { return Payload{} }
 	decls := target.declarations()!
 	if decls.len == 0 { return Payload{} }
 	origin := point.origin[T](target.range)!
-	mut hits := decls.map(point.locate[T](it.Destination, origin)!)
+	d := point.documents
+	mut hits := decls.map(d.locate[T](it.DefinitionTarget, origin)!)
 	sort_unique(mut hits)
 	return Payload.from(hits)
-}
-
-fn (p DocumentPosition) implementations[T]() ![]T {
-	mut documents := p.documents
-	file := p.view.id
-	local := WorkspaceRead.local(mut documents)
-	base := local.focus(p.view)!
-	candidate := base.implementation_at(file, p.offset)
-	owners := local.graph.membership(p.view.uri).slots
-	if candidate == none && owners.len <= 1 { return [] }
-	read := WorkspaceRead.open(mut documents, .consumers)!
-	sets := read.graph.builds(p.view.uri, none)!
-	inputs := read.load(sets)!
-	mut search := ImplementationSearch[T]{p, []}
-	if sets.len == 0 {
-		query := candidate or { return [] }
-		search.collect(base, query)!
-		return search.hits
-	}
-	for modules in inputs {
-		project := documents.projects.workspace(modules, base)!
-		query := project.implementation_at(file, p.offset) or { continue }
-		search.collect(project, query)!
-	}
-	sort_unique(mut search.hits)
-	return search.hits
 }
 
 fn DocumentPosition.prepare(mut s Session, request Call) !Payload {
@@ -216,23 +198,6 @@ fn DocumentPosition.highlights(mut s Session, call Call) !Payload {
 		highlights << DocumentHighlight.from(range, item.kind)
 	}
 	return Payload.from(highlights)
-}
-
-struct ImplementationSearch[T] {
-	DocumentPosition
-mut:
-	hits []T
-}
-
-fn (mut s ImplementationSearch[T]) collect(project &Project,
-	query analysis.ImplementationQuery) ! {
-	point := s.DocumentPosition
-	origin := point.origin[T](query.source)!
-	for id in project.implementations(query)! {
-		s.documents.files.poll(0)!
-		decl := project.declared(id.symbol()) or { continue }
-		s.hits << point.locate[T](decl.Destination, origin)!
-	}
 }
 
 struct RelatedTypes {
@@ -299,11 +264,12 @@ fn (q HierarchyQuery) related_calls(direction CallDirection) !Payload {
 	root := q.target.Declaration
 	if !root.item.is_function() { return Payload{} }
 	mut calls := CallHierarchy{ root: root, direction: direction }
-	if direction == .outgoing && !root.item.is_template() {
-		calls.collect(q.target.at.project)!
+	if direction == .incoming {
+		q.target.collect(.uses, mut calls)!
+	} else if root.item.is_template() {
+		q.target.collect(.dispatch, mut calls)!
 	} else {
-		builds := q.target.builds(SearchScope.uses)!
-		builds.collect(mut calls)!
+		calls.collect(q.target.at.project)!
 	}
 	groups := calls.finish()
 	return match direction {
@@ -313,8 +279,7 @@ fn (q HierarchyQuery) related_calls(direction CallDirection) !Payload {
 }
 
 fn (q HierarchyQuery) related_types(via HierarchyDirection) !Payload {
-	builds := q.target.builds(SearchScope.hierarchy)!
 	mut result := RelatedTypes{ HierarchyQuery: q, direction: via }
-	builds.collect(mut result)!
+	q.target.collect(.hierarchy, mut result)!
 	return result.items.finish()
 }

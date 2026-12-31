@@ -49,20 +49,19 @@ fn SemanticDiagnostic.reference(b &BodyBinder,
 	target := b.target(id)
 	ref := b.body.reference(id)
 	if target != none && target !is hir.SymbolId {
-		site := b.body.reference_sites.selection(id)?
+		site := b.body.reference_range(id)?
 		return target.diagnostic(ref.name, site)
 	}
 	if ref.kind != .callee { return none }
 	callee := b.output(id)?.value?
-	range := b.body.reference_sites.selection(id)?
+	range := b.body.reference_range(id)?
 	if callee is ValueType {
 		typ := b.world.representation(callee, .value)?
 		if typ.value_class() == .opaque { return none }
 		message := '`${ref.name}` is not callable'
 		return SemanticDiagnostic{range, .not_callable, message}
 	}
-	inputs := b.body.actuals.get(id)?
-	args := b.body.arguments(inputs.range)
+	args := b.body.call_inputs(id)?
 	count := args.len
 	expected := callee.arity_violation(b.world, count)?
 	if args.any(it is hir.InputKind && it == .spread) { return none }
@@ -109,9 +108,10 @@ pub fn (world &World) diagnostics[T](file FileId, parsed &T,
 	labels := world.type_labels(file) or {
 		return error('diagnostic source missing')
 	}
+	bodies := BodyLowering{ mode: .diagnostics, control: world.control }
 	mut query := DiagnosticQuery{
 		TypeLabels: labels
-		bodies:     BodyLowering.checking(world.control)
+		bodies:     bodies
 		issues:     issues
 	}
 	for issue in parsed.lexical {
@@ -153,10 +153,23 @@ fn (mut d DiagnosticQuery) visit(decl DeclarationHeader, owner ItemId) ! {
 	}
 	context := TypeContext.from(d.index, owner)
 	if context != none { d.header(decl, context) }
-	body := d.bodies.body(node, owner) or { return }
-	binder := d.bindings.binder(d.FileScope, body, context)
+	input := d.body_query(owner)
+	control := node.contains(.comptime_if) || node.contains(.comptime_for)
+	light := control || input.source == none
+	d.bodies.mode = if light { .diagnostics } else { .checked }
+	body := if !light && input.base != none {
+		input.base.body
+	} else {
+		d.bodies.body(node, owner) or { return }
+	}
 	d.check_global_shadows(body)!
-	d.check(binder)!
+	binder := if light {
+		d.bindings.binder(d.FileScope, body, context)
+	} else {
+		facts := input.analyze(body, context, body.specializes(item))
+		facts.binder(d.FileScope, context)
+	}
+	d.check(&binder)!
 	d.covered << body.range
 }
 
@@ -181,7 +194,7 @@ fn (mut d DiagnosticQuery) header(header DeclarationHeader,
 	context TypeContext) {
 	source := header.syntax.tree.source
 	for site in hir.HeaderRefs.lower(header).sites {
-		target := context.binding(d.world, site.id) or { continue }
+		target := context.binding(d.world, site) or { continue }
 		if target is hir.SymbolId { continue }
 		name := Identifier.unescape(site.selection.text(source))
 		issue := target.diagnostic(name, site.selection) or { continue }
@@ -203,15 +216,17 @@ fn (d &DiagnosticQuery) missing_module(node Element,
 	return SemanticDiagnostic{range, .unknown_module, message}
 }
 
-fn (mut d DiagnosticQuery) check(binder BodyBinder) ! {
+fn (mut d DiagnosticQuery) check(binder &BodyBinder) ! {
 	body := binder.body
 	for id in body.uses() {
 		d.world.control.poll(id.index)!
 		issue := SemanticDiagnostic.reference(binder, id) or { continue }
 		d.issues << issue
 	}
-	for slot, check in d.bodies.checks {
+	for slot, check in body.effects or { return }.checks {
 		d.world.control.poll(slot)!
+		if check.range.end == 0 { continue }
+		if check.expected.source is hir.FieldUpdate { continue }
 		issue := d.assignment(binder, check) or { continue }
 		d.issues << issue
 	}
@@ -248,6 +263,7 @@ fn (missing MissingName) diagnostic(name string, range Span) SemanticDiagnostic 
 }
 
 type ReferenceTarget = hir.SymbolId
+	| MemberSet
 	| InvalidImport
 	| MissingExport
 	| MissingMember
@@ -269,6 +285,6 @@ fn (target ReferenceTarget) diagnostic(name string,
 			message := 'type `${target.owner}` has no member `${name}`'
 			return SemanticDiagnostic{range, .unknown_member, message}
 		}
-		hir.SymbolId { return none }
+		hir.SymbolId, MemberSet { return none }
 	}
 }

@@ -1,5 +1,6 @@
 module hir
 
+import hash { wyhash64_c }
 import modules.syntax { Tree, Element }
 import modules.vfs { FileId }
 import modules.task { Control }
@@ -17,6 +18,10 @@ pub struct ItemId {
 	Generation
 pub:
 	ordinal int
+}
+
+pub fn (id ItemId) hash() u64 {
+	return wyhash64_c(u64(id.file), u64(id.ordinal))
 }
 
 pub fn (id ItemId) symbol() SymbolId {
@@ -230,9 +235,23 @@ mut:
 	ready ?&Index
 }
 
-pub fn (mut v IndexRevision) candidate(kind syntax.Kind) ?&Index {
+pub enum DeclarationSet {
+	globals
+	methods
+	interfaces
+	foreign
+}
+
+pub fn (mut v IndexRevision) candidate(set DeclarationSet) ?&Index {
 	if ready := v.ready { return ready }
-	if !v.tree.root().contains(kind) { return none }
+	root := v.tree.root()
+	present := match set {
+		.globals { root.contains(.global_binding) }
+		.methods { root.contains(.receiver) }
+		.interfaces { root.contains(.interface_declaration) }
+		.foreign { v.tree.source.contains_u8(`C`) }
+	}
+	if !present { return none }
 	return v.index()
 }
 

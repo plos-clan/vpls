@@ -3,11 +3,11 @@ module analysis
 import modules.ast { Call, ImportSegment, TokenCursor }
 import modules.task { Control }
 import modules.project as build
-import modules.hir { BodyId, Span, NameSite, HeaderReference }
+import modules.hir { BodyId, SymbolId, Span, NameSite, HeaderReference }
 import modules.syntax { Element, Walk }
 import modules.text { Encoding, Range }
 import modules.vfs { FileId, View }
-import modules.resolve { World, SourceBindings }
+import modules.resolve { World, BoundBody, SourceBindings }
 
 type RegionTarget = hir.BodyId | Span | syntax.Element
 
@@ -81,7 +81,7 @@ fn (s Source) select_region(id BodyId) Element {
 	return s.index().surface.region_node(id, mut walk) or { tree.root() }
 }
 
-fn (s Source) region(selection Span, control Control) !Element {
+fn (s Source) region(selection RegionTarget, control Control) !Element {
 	control.poll(0)!
 	id := s.query_id(selection)!
 	node := s.select_region(id)
@@ -93,6 +93,30 @@ fn (s Source) region(selection Span, control Control) !Element {
 	entry.value.parsed = ParsedRegion{expanded.tree, none}
 	entry.changed()
 	return expanded
+}
+
+pub fn (s Source) syntax_region(id BodyId, control Control) !Element {
+	node := s.region(id, control)!
+	if node.kind != .root || id == 0 { return node }
+	return s.select_region(id)
+}
+
+pub fn (s Source) evaluated(id BodyId) ?&BoundBody {
+	entry := s.queries.cached(id)?
+	return entry.value.evaluated
+}
+
+pub fn (s Source) retain_body(facts &BoundBody) {
+	mut owner := s.queries
+	cache := owner.cache or { return }
+	limit := owner.parsing.limit
+	id := BodyId(facts.body.owner.ordinal)
+	if cache.cost >= limit && id !in owner.slots { return }
+	if owner.prepared(BodyId(0)) != none { return }
+	mut entry := owner.query(id)
+	if entry.value.prepared == none { entry.value.epoch = owner.epoch }
+	entry.value.evaluated = facts
+	entry.changed()
 }
 
 fn (s Source) expand(node Element, control Control) !Element {
@@ -111,6 +135,20 @@ fn (s Source) expand(node Element, control Control) !Element {
 	mut queries := s.queries
 	queries.input(complete)
 	return complete.tree.root()
+}
+
+pub fn (s Source) changed_bodies(before Source) map[int]bool {
+	current := s.index().surface
+	previous := before.index().surface
+	old, content := before.view.text.content, s.view.text.content
+	mut changed := map[int]bool{}
+	for slot, origin in current.origins {
+		prior := previous.origins[slot].range
+		span := origin.range
+		if span.same_content(prior, content, old) { continue }
+		changed[slot + 1] = true
+	}
+	return changed
 }
 
 pub fn (s Source) local(offset int, projects ?LocalProjects,
@@ -152,16 +190,17 @@ fn (s Source) header(owner hir.ItemId, point Span) ?HeaderReference {
 		found
 	}
 	site := NameSite.at(refs.sites, point.start)?
-	return HeaderReference{index, owner, site.selection, site.id}
+	return HeaderReference{index, owner, site}
 }
 
-fn (s Source) prepare(site RegionTarget, check Control) !PreparedRegion {
+fn (s Source) prepare(site RegionTarget, check Control,
+	mode ?hir.BodyMode) !PreparedRegion {
 	check.poll(0)!
 	key := s.query_id(site)!
 	if ready := s.queries.prepared(key) { return ready }
-	if site is Element { return s.lower(site, check) }
+	if site is Element { return s.lower(site, check, mode) }
 	node := s.select_region(key)
-	return s.lower(s.expand(node, check)!, check)
+	return s.lower(s.expand(node, check)!, check, mode)
 }
 
 fn (s Source) prepare_body(id BodyId, mut walk Walk,
@@ -173,17 +212,21 @@ fn (s Source) prepare_body(id BodyId, mut walk Walk,
 	return s.lower(s.expand(node, control)!, control)
 }
 
-fn (s Source) lower(node Element, control Control) !PreparedRegion {
+fn (s Source) lower(node Element, control Control,
+	mode ?hir.BodyMode) !PreparedRegion {
 	mut owner := s.queries
 	parse := owner.parsed()
 	full := parse != none && voidptr(parse.tree) == voidptr(node.tree)
 	epoch := if full { owner.epoch } else { u64(0) }
 	mut work := hir.BodyLowering{ control: control }
-	previous := if full && node.kind == .root && owner.slots.len > 1 {
+	if node.kind != .root && mode != none { work.mode = mode }
+	mut previous := if full && node.kind == .root && owner.slots.len > 1 {
 		owner.bodies(epoch, control)!
 	} else {
 		map[int]&hir.Body{}
 	}
+	key := s.query_id(node)!
+	if facts := s.evaluated(key) { previous[int(key)] = facts.body }
 	region := work.region(s.index(), node, previous)!
 	mut entry := owner.query(region.id)
 	entry.value.epoch = epoch
@@ -196,7 +239,7 @@ fn (s Source) lower(node Element, control Control) !PreparedRegion {
 }
 
 fn (source Source) bind(target RegionTarget, world &World) !SourceBindings {
-	prepared := source.prepare(target, world.control)!
+	prepared := source.prepare(target, world.control, .checked)!
 	mut queries := prepared.entry
 	if cached := queries.value.bound {
 		if bound := cached.in_world(world) { return bound }
@@ -210,12 +253,17 @@ fn (source Source) bind(target RegionTarget, world &World) !SourceBindings {
 	return bound
 }
 
-pub fn (s Source) declaration(ordinal int, slot int) ?Declaration {
+pub fn (s Source) declaration(symbol SymbolId) ?Declaration {
+	if symbol.kind != .declaration { return none }
+	return Declaration.from(s, s.index().definition(symbol)?)
+}
+
+fn (s Source) remap(symbol SymbolId) ?Declaration {
+	ordinal := symbol.owner.ordinal
 	index := s.index()
 	if ordinal <= 0 || ordinal > index.surface.items.len { return none }
 	owner := index.id(ordinal - 1)
-	target := index.definition(index.declaration(owner, slot)?)?
-	return Declaration.from(s, target)
+	return s.declaration(index.declaration(owner, symbol.slot)?)
 }
 
 pub fn (s Source) declaration_at(offset int) ?Declaration {
@@ -229,7 +277,7 @@ pub fn (s Source) declaration_at(offset int) ?Declaration {
 pub fn (s Source) call(offset int, control Control) ?CallSite {
 	prepared := s.region(Span{offset, offset}, control) or { return none }
 	call := Call.at(prepared, offset)?
-	name := call.name()?
+	name := call.callee.name()?
 	return CallSite{s.view, name.start, call.argument}
 }
 

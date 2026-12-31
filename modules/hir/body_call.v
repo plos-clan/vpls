@@ -1,6 +1,6 @@
 module hir
 
-import modules.ast { Invocation, Selector }
+import modules.ast { Invocation, ReferenceName, Selector }
 import modules.lexer { Identifier }
 import modules.syntax { Element, Walk }
 
@@ -27,7 +27,7 @@ fn (mut l BodyLowering) invocation(call Invocation, scope ScopeId) {
 	l.value_steps << Operand{ node: call.callee, role: .callee }
 	if inner != scope { l.value_steps << scope }
 	start := l.evidence.len
-	mut sites := l.check_types
+	mut sites := l.mode != .bindings
 	for arg in call.inputs() {
 		if start + arg.slot < l.evidence.len { continue }
 		expected := EnumContext{ source: CallSlot{slot, arg.slot} }
@@ -94,6 +94,7 @@ fn (inputs &CallInputs) bind(callee ValueOrigin, mut body BodyLowering) {
 	scope := inputs.scope
 	if id := callee.call_target(body) {
 		body.actuals.append(id, InputRange{scope, inputs.range})
+		if body.mode != .diagnostics { inputs.comparison(id, mut body) }
 	}
 	for member in inputs.members {
 		slot := ArgumentSlot{callee, member.slot}
@@ -105,20 +106,29 @@ fn (inputs &CallInputs) bind(callee ValueOrigin, mut body BodyLowering) {
 	body.required.include(callee.root)
 	mut frames := &body.frames
 	start := frames.len
-	mut owner := ReferenceUse{ kind: .field }
+	mut fields := FieldInputs{}
 	for arg in args {
 		slot := ArgumentSlot{callee, arg.slot}
 		expected := ExpectedType{ source: slot }
 		value := arg.value
 		field := value.kind == .field_initializer
-		first := field && owner.source == .none
-		if first { owner = body.member(.field, expected) }
-		if field { frames << BodyFrame{owner, scope, Walk.single(value)} }
-		if field || !body.check_types { continue }
+		first := field && fields.owner.source == .none
+		if first { fields.owner = body.member(.field, expected) }
+		if field { frames << BodyFrame{fields, scope, Walk.single(value)} }
+		if field || body.mode == .bindings { continue }
 		actual := body.evidence[inputs.range.start + arg.slot]
 		if actual !is ValueOrigin { continue }
 		range := Span.trimmed(value)
 		body.checks << TypeCheck{range, expected, actual as ValueOrigin}
 	}
 	body.order_frames(start)
+}
+
+fn (inputs &CallInputs) comparison(id ReferenceId, mut l BodyLowering) {
+	call := l.references[id.index]
+	if call.unqualified() { return }
+	arity := inputs.range.end - inputs.range.start
+	op := ReferenceName(call.name).comparison(arity) or { return }
+	use := l.direct_member(id, .element_call, .reference)
+	l.references << Reference{use, l.names.intern(op), call.scope}
 }

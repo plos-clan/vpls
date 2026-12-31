@@ -1,6 +1,6 @@
 module project
 
-import modules.lexer { Identifier }
+import modules.ast { ReferenceName }
 import modules.vfs { Path }
 
 pub struct RenameQuery {
@@ -11,8 +11,8 @@ pub:
 }
 
 fn (q RenameQuery) matches(text string) bool {
-	if Identifier.find(text, q.name, 0) != none { return true }
-	return Identifier.find(text, q.replacement, 0) != none
+	if ReferenceName(q.name).find(text, 0) != none { return true }
+	return ReferenceName(q.replacement).find(text, 0) != none
 }
 
 pub struct RenameContexts {
@@ -123,8 +123,15 @@ fn (mut s RenameSearch) collect(capture &Capture) ! {
 		inventory := tree.inventories[base] or { continue }
 		s.seen[base] = true
 		if !source.local && (limited || tree.is_library(base)) { continue }
-		for files in inventory.directories { s.inspect(files)! }
-		for _, dir in inventory.visited { s.inspect(dir.tests(none)!)! }
+		s.candidates(inventory)!
+	}
+}
+
+fn (mut s RenameSearch) candidates(inventory &SourceInventory) ! {
+	for files in inventory.directories { s.inspect(files)! }
+	for _, dir in inventory.visited {
+		tests := dir.tests(none, .complete)!
+		s.inspect(tests)!
 	}
 }
 

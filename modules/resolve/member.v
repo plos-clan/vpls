@@ -10,6 +10,10 @@ struct BoundDefinition {
 	arguments ?&Substitution
 }
 
+fn (f BoundDefinition) result(w &World) ?ValueType {
+	return w.value_type(f.id.owner, f.arguments)
+}
+
 struct MemberSelection {
 	fit    TypeMatch
 	member ?BoundDefinition
@@ -31,6 +35,7 @@ enum MemberAccess as u8 {
 	type_value
 	initializer
 	layout
+	implicit
 	contract
 }
 
@@ -41,17 +46,17 @@ struct MemberUse {
 }
 
 fn MemberUse.from(receiver MemberReceiver, role ReferenceKind,
-	kind NominalKind) ?MemberUse {
+	owner ?Nominal) ?MemberUse {
 	instance := receiver is ValueType
 	field := DeclarationKind.field
 	value := match true {
 		instance { field }
-		kind == .sum_type { DeclarationKind.variant }
+		owner?.kind == .sum_type { DeclarationKind.variant }
 		else { DeclarationKind.enum_member }
 	}
 	call := if instance { DeclarationKind.method } else { .function }
 	if role.enum_shorthand() {
-		if kind != .enumeration { return none }
+		if owner?.kind != .enumeration { return none }
 		return MemberUse{.selector, value, value}
 	}
 	if role == .type_name && value != .variant { return none }
@@ -105,34 +110,32 @@ fn (q &MemberQuery) bind(world &World,
 	rank := inference.match_arguments(template.arguments, actual.types)
 	if rank == .mismatch { return none }
 	if rank == .unknown { return ReceiverMatch{ rank: rank } }
-	checked := env.substitute(inference.bindings, params)?
+	checked := env.substitute(inference.bindings, params, false)?
 	return ReceiverMatch{rank, checked}
 }
 
-fn (q MemberQuery) search(world &World, start int,
+fn (q MemberQuery) search(world &World, start ?MemberBase,
 	reach MemberReach) MemberSelection {
-	mut slot := start
-	mut active := q
+	mut root := start or { return MemberSelection{} }
+	mut aliases := AliasChain{ world: world, view: .declared }
 	for {
-		group := world.scope_names(slot) or { return uncertain_member }
-		found := group.select(active, world)
+		set := world.scope_names(root.slot) or { return uncertain_member }
+		active := MemberQuery{ ...q, arguments: root.arguments }
+		found := set.select(active, world)
 		if found.fit != .mismatch || reach == .direct { return found }
-		base := group.base or { break }
-		slot = base.slot
-		active = MemberQuery{ ...q, arguments: base.arguments }
+		root = aliases.base(root) or { break }
 	}
 	if reach != .promoted { return MemberSelection{} }
-	mut members := world.facts.members
 	mode := if q.kind == .method { Promotion.methods } else { .fields }
-	slots := members.promoted(slot, mode, world.control) or {
+	slots := world.promoted(root, mode) or {
 		return uncertain_member
 	}
 	depth := if q.kind == .method { MemberReach.direct } else { .aliases }
-	inherited := MemberQuery{ ...q, arguments: none }
 	mut selected := MemberSelection{}
 	for i, parent in slots {
 		if world.control.checkpoint(i) { return uncertain_member }
-		selected = selected.merge(inherited.search(world, parent, depth))
+		found := q.search(world, parent.MemberBase, depth)
+		selected = selected.merge(found)
 	}
 	return selected
 }
@@ -177,11 +180,11 @@ enum MemberIntent {
 struct MemberLookup {
 	MemberUse
 	world     &World
-	root      int
+	root      ?MemberBase
 	module_id int
-	arguments ?&Substitution
 	reach     MemberReach
 	base      ?ValueType
+	sum       ?MemberBase
 }
 
 fn (m MemberLookup) enum_type(members hir.EnumMembers) ?ValueType {
@@ -207,9 +210,13 @@ fn (m MemberLookup) select(name string, use MemberIntent) MemberSelection {
 
 fn (m MemberLookup) find(kind DeclarationKind, name string) MemberSelection {
 	key := kind.member_name(name)
-	query := MemberQuery{kind, m.access, m.module_id, key, m.arguments}
+	query := MemberQuery{kind, m.access, m.module_id, key, none}
 	selected := query.search(m.world, m.root, m.reach)
 	if selected.fit != .mismatch || kind != .method { return selected }
+	if parent := m.sum {
+		found := query.search(m.world, parent, .direct)
+		if found.fit != .mismatch { return found }
+	}
 	actual := m.container() or { return selected }
 	extensions := m.world.container_methods() or { return uncertain_member }
 	method := ContainerQuery{query, actual}
@@ -233,10 +240,9 @@ fn (m MemberLookup) missing(ref hir.Reference) ?MissingMember {
 	}
 	if ref.kind == .callee {
 		if m.primary == .method && name in ['str', 'free'] { return none }
-		if name in m.enum_methods() { return none }
 	}
 	w := m.world
-	root := w.facts.members.scopes[m.root]
+	root := w.facts.members.scopes[m.root?.slot]
 	file := w.scope(root.owner.file)?
 	item := file.index.item(root.owner)?
 	owner := item.names[0] or { return none }
@@ -253,18 +259,16 @@ fn (m MemberLookup) missing(ref hir.Reference) ?MissingMember {
 
 fn (m &MemberLookup) candidates(filter CompletionFilter) ?Candidates {
 	w := m.world
-	mut index := w.facts.members
 	mut names := []string{}
 	prefix := filter.prefix
-	prefixes := [prefix, '@' + prefix]!
-	root := m.collect_names(m.root, prefixes, mut names)?
-	if m.reach == .promoted {
-		slots := index.promoted(root, .names, w.control) or { []int{} }
-		for slot in slots { m.collect_names(slot, prefixes, mut names)? }
+	forms := [prefix, '@' + prefix]!
+	if root := m.root {
+		m.collect_names(root, forms, mut names, m.reach)?
 	}
+	if parent := m.sum { m.collect_names(parent, forms, mut names)? }
 	if m.container() != none {
 		mut extensions := w.container_methods()?
-		extensions.collect(prefixes, mut names)
+		extensions.collect(forms, mut names)
 	}
 	for name in m.enum_methods() {
 		if name.starts_with(prefix) { names << name }
@@ -273,21 +277,24 @@ fn (m &MemberLookup) candidates(filter CompletionFilter) ?Candidates {
 	return filter.collect(names, m)
 }
 
-fn (m &MemberLookup) collect_names(start int, prefixes [2]string,
-	mut names []string) ?int {
-	mut slot := start
+fn (m &MemberLookup) collect_names(start MemberBase, forms [2]string,
+	mut names []string, reach ?MemberReach) ? {
+	mut active := start
+	mut aliases := AliasChain{ world: m.world, view: .declared }
 	for {
-		mut group := m.world.scope_names(slot)?
-		group.collect(prefixes, mut names)
-		base := group.base or { break }
-		slot = base.slot
+		mut group := m.world.scope_names(active.slot)?
+		group.collect(forms, mut names)
+		active = aliases.base(active) or { break }
 	}
-	return slot
+	if reach != ?MemberReach(.promoted) { return }
+	parents := m.world.promoted(active, .names) or { return }
+	for p in parents { m.collect_names(p.MemberBase, forms, mut names)? }
 }
 
 fn (m MemberLookup) enum_methods() []string {
 	if m.primary == m.secondary { return no_methods }
-	root := m.world.facts.members.scopes[m.root].Nominal
+	primary := m.root or { return no_methods }
+	root := m.world.facts.members.scopes[primary.slot].Nominal
 	if root.kind !in [.alias, .enumeration] { return no_methods }
 	base := m.world.representation(root.value(), .receiver) or {
 		return no_methods
@@ -302,6 +309,18 @@ fn (m MemberLookup) enum_methods() []string {
 		return if flags { flag_conversions } else { enum_conversions }
 	}
 	return if flags { flag_methods } else { enum_methods }
+}
+
+fn (m MemberLookup) enum_call(ref hir.Reference) ?TypedCall {
+	if ref.kind != .callee || ref.name !in m.enum_methods() { return none }
+	return match ref.name {
+		'has', 'all' { TypedCall{bool_type, none, m.base?} }
+		'set', 'clear', 'toggle' { TypedCall{none, none, m.base?} }
+		'zero' { TypedCall{m.base?, none, CallForm.empty} }
+		'is_empty' { TypedCall{bool_type, none, CallForm.empty} }
+		'set_all', 'clear_all' { TypedCall{none, none, CallForm.empty} }
+		else { TypedCall{} }
+	}
 }
 
 fn (m &MemberLookup) candidate(name string) ?Candidate {

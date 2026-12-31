@@ -23,7 +23,6 @@ struct MemberEntry {
 }
 
 struct MemberNames {
-	base ?MemberBase
 mut:
 	entries  map[string]int
 	variants []MemberEntry
@@ -89,7 +88,7 @@ fn (mut s MemberNames) include_containers(index &Index, control Control) ? {
 }
 
 fn (s &MemberNames) select[T](query &T, world &World) MemberSelection {
-	restricted := query.access !in [.contract, .layout]
+	restricted := query.access in [.selector, .type_value, .initializer]
 	if !s.complete { return uncertain_member }
 	mut selected := MemberSelection{}
 	first := s.entries[query.name] or { return selected }
@@ -125,14 +124,27 @@ enum MemberVisit as u8 {
 	expanded
 }
 
+struct Promoted {
+	MemberBase
+	field  ItemId
+	parent int
+}
+
 struct MemberPlan {
-	root  int
-	slots []int
+	root  MemberBase
+	slots []Promoted
 }
 
 struct EmbeddedScope {
 	source int
 	target int
+	field  ItemId
+}
+
+struct Embedding {
+	EmbeddedScope
+	parent ?&Substitution
+	from   int
 }
 
 @[heap]
@@ -171,30 +183,37 @@ fn (mut m MemberIndex) validate_embeddings(first int) {
 	}
 }
 
-fn (mut m MemberIndex) promoted(root int, mode Promotion,
-	control Control) ?[]int {
+fn (w &World) promoted(root MemberBase, mode Promotion) ?[]Promoted {
+	mut m := w.facts.members
 	if plan := m.plans[int(mode)] {
 		if plan.root == root { return plan.slots }
 	}
-	edges := m.scopes[root].parents?
-	if edges.len == 0 { return []int{} }
-	interfaces := mode != .fields || m.scopes[root].kind == .interface_type
+	scope := &m.scopes[root.slot]
+	edges := scope.parents?
+	if edges.len == 0 { return [] }
+	interfaces := mode != .fields || scope.kind == .interface_type
 	mut seen := []MemberVisit{len: m.scopes.len}
-	mut pending := edges.clone()
-	mut slots := []int{}
+	mut pending := edges.map(Embedding{it, root.arguments, -1})
+	mut slots := []Promoted{}
 	for step := 0; pending.len > 0; step++ {
-		if control.checkpoint(step) { return none }
+		if w.control.checkpoint(step) { return none }
 		edge := pending.pop()
 		if seen[edge.source].has(.selected) { continue }
 		seen[edge.source].set(.selected)
 		target := &m.scopes[edge.target]
 		if target.kind == .interface_type && !interfaces { continue }
-		slots << edge.source
+		value := w.value_type(edge.field, edge.parent)?
+		base := MemberBase{edge.source, value.arguments}
+		slots << Promoted{base, edge.field, edge.from}
 		source := &m.scopes[edge.source]
 		if mode == .methods && source.kind == .alias { continue }
 		if seen[edge.target].has(.expanded) { continue }
 		seen[edge.target].set(.expanded)
-		pending << target.parents?
+		parents := target.parents?
+		if parents.len == 0 { continue }
+		args := w.representation(value, .receiver)?.arguments
+		from := slots.len - 1
+		for parent in parents { pending << Embedding{parent, args, from} }
 	}
 	m.plans[int(mode)] = MemberPlan{root, slots}
 	return slots
@@ -206,7 +225,7 @@ fn (w &World) container_methods() ?&MemberNames {
 	mut names := &MemberNames{}
 	for slot in 0 .. w.ids.len {
 		if w.control.checkpoint(0) { return none }
-		index := w.inputs.candidate(slot, .receiver) or { continue }
+		index := w.inputs.candidate(slot, .methods) or { continue }
 		names.include_containers(index, w.control)?
 	}
 	members.containers = names
@@ -242,7 +261,7 @@ fn (w &World) register_scope(owner ItemId) ?int {
 	item := file.index.item(owner)?
 	mut members := w.facts.members
 	if slot := members.slots[item] { return slot }
-	kind := NominalKind.owner(item.kind)?
+	kind := NominalKind.owner(item)?
 	slot := members.scopes.len
 	members.scopes << MemberScope{ Nominal: Nominal{owner, kind} }
 	members.slots[item] = slot
@@ -257,16 +276,14 @@ fn (w &World) scope_names(slot int) ?&MemberNames {
 	index := file.index
 	owner := index.slot(scope.owner)?
 	receiver := &index.surface.items[owner]
-	base := file.base_scope(scope.Nominal)
 	methods := w.symbols(file.module)?.receiver_methods(receiver)
 	mut names := &MemberNames{
-		base:     base
 		variants: []MemberEntry{cap: methods.len}
 	}
 	names.entries.reserve(u32(methods.len))
 	for i in index.children(owner, w.control) {
 		item := &index.surface.items[i]
-		if NominalKind.owner(item.kind) != none { continue }
+		if NominalKind.owner(item) != none { continue }
 		if item.kind == .embedded_type {
 			names.embedded(scope.kind, index, i)
 			continue
@@ -307,7 +324,7 @@ fn (world &World) embedding(owner ItemId, parent NominalKind) ?EmbeddedScope {
 		if direct.kind != .interface_type || typ.shape.head() != .nominal {
 			return none
 		}
-		return EmbeddedScope{source, source}
+		return EmbeddedScope{source, source, owner}
 	}
 	if parent != .aggregate { return none }
 	base := world.representation(typ, .receiver)?
@@ -316,5 +333,6 @@ fn (world &World) embedding(owner ItemId, parent NominalKind) ?EmbeddedScope {
 	if target.kind != .aggregate && direct.kind != .interface_type {
 		return none
 	}
-	return EmbeddedScope{source, world.register_scope(target.owner)?}
+	slot := world.register_scope(target.owner)?
+	return EmbeddedScope{source, slot, owner}
 }

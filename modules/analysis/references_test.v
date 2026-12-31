@@ -304,7 +304,7 @@ fn test_instantiated_members_use_only_types_at_resolved_calls() {
 	}
 	assert model.references(file, unused).items.len == 1
 	site := model.definition_site(file, call)? as MemberSite
-	symbols := model.members(site).symbols
+	symbols := model.members(site)
 	mut targets := symbols.map(model.declared(it)?.selection.start)
 	targets.sort()
 	assert targets == [first, second]
@@ -378,6 +378,29 @@ fn test_recursive_generic_calls_terminate_and_preserve_receiver_bindings() {
 	loop := content.index('read()\n')?
 	found := model.references(file, at)
 	assert found.items.map(it.range.start) == [at, visit, loop]
+}
+
+fn test_larger_nested_arguments_can_select_a_different_method() {
+	source := [
+		'struct First {}',
+		'fn (f First) read() {}',
+		'struct Box[T] { value T }',
+		'fn (b Box[T]) read() {}',
+		'struct Bundle[T] { item T }',
+		'fn visit[T](v T, again bool) {',
+		'  v.item.read()',
+		'  if again { visit(Bundle[Box[First]]{}, false) }',
+		'}',
+		'fn run() { visit(Bundle[First]{}, true) }',
+	].join('\n')
+	snapshot, file := ProjectModel.single(source)!
+	call := source.last_index('read()')?
+	for receiver in ['First', 'Box[T]'] {
+		head := ') read()'
+		at := source.index(receiver + head)? + receiver.len + 2
+		uses := snapshot.references(file, at)
+		assert uses.items.map(it.range.start) == [at, call]
+	}
 }
 
 fn test_generic_method_reached_through_an_independent_module() {

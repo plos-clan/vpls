@@ -74,7 +74,7 @@ pub struct RecordFields {
 
 fn (s RecordFields) scope(file FileScope) FieldScope {
 	arg := s.argument or { return FieldScope{ owner: s.constructor(file) } }
-	binder := s.binder(file, none, arg)
+	binder := s.bind(file, arg)
 	params := binder.parameters(s.id)
 	owner := if p := params { p.type_at(arg.record) } else { none }
 	return FieldScope{owner, s.arguments(binder.body, params)}
@@ -245,7 +245,7 @@ pub fn (s CompletionScope) imports(world &World, id FileId) ?ImportSearch {
 	}
 	if s !is ReferenceCursor { return none }
 	site := s as ReferenceCursor
-	body := site.binder(caller, none, none).body
+	body := site.bind(caller, none).body
 	ref := body.reference(site.id)
 	visible := VisibleNames{caller, body.names_at(site.id), none}
 	if ref.unqualified() { return ImportSearch{visible, '', false} }
@@ -267,7 +267,7 @@ pub fn (w &World) completions(file FileId, scope CompletionScope,
 	if scope is RecordFields { return scope.candidates(caller, filter) }
 	if scope is Namespace { return scope.candidates(caller, filter) }
 	site := scope as ReferenceCursor
-	binder := site.binder(caller, none, none)
+	binder := site.bind(caller, none)
 	ref := site.body.reference(site.id)
 	if ref.unqualified() {
 		names := VisibleNames{caller, binder.body.names_at(site.id), none}
@@ -299,7 +299,7 @@ fn (f CompletionFilter) collect[T](keys []string, scope T) ?Candidates {
 
 fn (f CompletionFilter) members(file FileScope, target ModuleName,
 	edit ?ImportSelection) ?Candidates {
-	mut symbols := file.world.symbols(target.slot)?
+	mut symbols := target.symbols(file.world)?
 	members := ModuleMembers{file, symbols, target.visibility, edit}
 	return f.collect(symbols.matching(f.prefix), members)
 }
@@ -307,7 +307,8 @@ fn (f CompletionFilter) members(file FileScope, target ModuleName,
 fn (f CompletionFilter) fields(file FileScope, typ ?ValueType) ?Candidates {
 	record := file.world.representation(typ?, .initializer)?
 	owner := TypeReceiver{record}
-	members := file.members(owner, .field)?
+	scope := ReceiverScope{ FileScope: file }
+	members := scope.members(owner, .field)?
 	return members.candidates(f)
 }
 

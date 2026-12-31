@@ -38,7 +38,8 @@ fn (context ElementContext) array_field(field KeyValue, parent ScopeId,
 }
 
 struct Operands {
-	op Operation
+	op   Operation
+	site Span
 mut:
 	items  Walk
 	needed bool = true
@@ -46,22 +47,26 @@ mut:
 
 fn Operands.from(input Operand) ?Operands {
 	node := input.node
+	if node.kind == .comptime_member {
+		return Operands{Operator.reflected, Span{}, node.children(), true}
+	}
 	if node.kind != .binary_expression {
 		view := Collection.read(node)?
 		mut layer := TypeLayer(view.kind)
 		if input.needed { layer = view.shape()? }
-		return Operands{layer, view.items, input.needed}
+		return Operands{layer, Span{}, view.items, input.needed}
 	}
-	if !input.needed { return none }
 	items := node.children()
 	mut operator := items
-	op := match operator.token()?.token {
-		.plus { Operator.add }
-		.minus, .star, .slash { Operator.arithmetic }
-		.percent, .pipe, .caret, .ampersand { Operator.integral }
-		else { return none }
+	mut token := operator.token()?
+	if token.token == .bang { token = operator.token()? }
+	op := match token.token {
+		.left_shift { Operation(Operator.append) }
+		.ampersand, .pipe, .caret { Operation(Operator.integral) }
+		else { Operation(Infix.from(token.token)?) }
 	}
-	return Operands{op, items, true}
+	site := Span{token.start, token.end}
+	return Operands{op, site, items, true}
 }
 
 fn (inputs Operands) finish(run &ValueRun, seed ValueInput,
@@ -75,20 +80,21 @@ fn (inputs Operands) finish(run &ValueRun, seed ValueInput,
 		lowering.frames << BodyFrame{context, scope, inputs.items}
 		return
 	}
-	collection := inputs.op is TypeLayer
-	hint := if !collection {
+	depth := inputs.op.context_depth()
+	hint := if depth == none {
 		?EnumContext(none)
 	} else if seed is ValueOrigin {
 		EnumContext{ source: seed }
 	} else if seed as InputKind == .contextual {
-		lowering.enum_context(run, 1)
+		lowering.enum_context(run, depth)
 	} else {
 		none
 	}
+	collection := inputs.op is TypeLayer
 	mut items := inputs.items
 	first := lowering.evidence.len
 	at := lowering.value_steps.len
-	lowering.value_steps << Formula{}
+	lowering.value_steps << Calculation{}
 	lowering.evidence << seed
 	for turn := 0; ; turn++ {
 		if lowering.control.checkpoint(turn) { return }
@@ -100,7 +106,8 @@ fn (inputs Operands) finish(run &ValueRun, seed ValueInput,
 		lowering.evidence << source
 	}
 	range := Span{first, lowering.evidence.len}
-	lowering.value_steps[at] = Formula{inputs.op, range}
+	formula := Formula{inputs.op, range}
+	lowering.value_steps[at] = Calculation{formula, inputs.site}
 }
 
 fn (mut l BodyLowering) element_value(node Element, scope ScopeId) Element {
@@ -114,7 +121,7 @@ fn (mut l BodyLowering) element_value(node Element, scope ScopeId) Element {
 	return entry.value
 }
 
-fn (mut l BodyLowering) container(node Element,
+fn (mut l BodyLowering) typed_expression(node Element,
 	scope ScopeId) ?ValueOrigin {
 	origin := if typ := ShapedType.constructed(node) {
 		?ValueOrigin(l.type_value(typ, scope))

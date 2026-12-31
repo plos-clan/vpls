@@ -9,6 +9,7 @@ import modules.task { Control }
 
 pub enum WorkspaceScope {
 	dependencies
+	tests
 	symbols
 	consumers
 	inventory
@@ -127,8 +128,28 @@ pub fn (env Discovery) imports(context ImportContext,
 	return &DirectoryImports{ ModuleSite: site }
 }
 
+pub struct WorkspaceCatalog {
+	source   Discovery
+	listings SourceDirectories
+	packages map[Path]Package
+}
+
+pub fn (catalog &WorkspaceCatalog) expand(input WorkspaceInputs,
+	graph &WorkspaceGraph) !Workspace {
+	mut capture := Capture.open(catalog.source, input, .partial)!
+	mut tree := capture.tree
+	tree.listings = catalog.listings.clone()
+	tree.packages = catalog.packages.clone()
+	for uri, file in graph.files {
+		tree.sources[uri] = CapturedFile{ imports: file.imports }
+	}
+	folders := capture.folders(input.directories)!
+	return capture.workspace(folders, .consumers, '')
+}
+
 pub fn (env Discovery) discover(input WorkspaceInputs) !Workspace {
 	mut capture := Capture.open(env, input, .partial)!
+	if input.scope == .tests { return capture.tests(input.files) }
 	mut focus := ''
 	local := input.scope == .dependencies && input.directories.len == 0
 	if local && input.files.len == 1 && Path.has_scheme(input.files[0]) {
@@ -141,11 +162,8 @@ pub fn (env Discovery) discover(input WorkspaceInputs) !Workspace {
 		use := if uri == focus { FileUse.focused } else { .opened }
 		capture.include_file(uri, use)!
 	}
-	if input.scope != .dependencies {
-		for root in folders { capture.expand(root, input.scope)! }
-	}
 	if capture.active == env.config { focus = '' }
-	return capture.workspace(folders, focus)
+	return capture.workspace(folders, input.scope, focus)
 }
 
 pub fn (env Discovery) rename_contexts(query RenameQuery,
@@ -218,7 +236,7 @@ fn (s &SourceInputs) overlay(uri string) ?string {
 	return buffer.snapshot().content
 }
 
-fn (s &SourceInputs) capture(uri string, content string,
+pub fn (s &SourceInputs) capture(uri string, content string,
 	disk ?string) !CapturedFile {
 	saved := if s.headers == none { disk } else { none }
 	if cache := s.cache {

@@ -2,6 +2,7 @@ module resolve
 
 import modules.sequence { PageWrite, Pages }
 import modules.hir {
+	DeclarationSet,
 	DefinitionLink,
 	HeaderReference,
 	Index,
@@ -12,7 +13,6 @@ import modules.project { Module, ModulePath, SourceFile }
 import modules.task { Control }
 import modules.lexer { Identifier }
 import modules.vfs { FileId }
-import modules.syntax { Kind }
 
 interface DeclarationSource {
 	declarations() &hir.IndexRevision
@@ -22,14 +22,36 @@ interface SourceVariant {
 	variant() ?SourceFile
 }
 
+enum InputMatch {
+	surface
+	revision
+}
+
 interface IndexInputs {
+	identity(slot int, mode InputMatch) voidptr
+	bodies(slot int) ?BodySource
 	variant(slot int) ?SourceFile
 	index(slot int) &Index
-	candidate(slot int, kind Kind) ?&Index
+	candidate(slot int, set DeclarationSet) ?&Index
 }
 
 struct Indexes[T] {
 	rows Pages[T]
+}
+
+fn (s &Indexes[T]) identity(slot int, mode InputMatch) voidptr {
+	if mode == .surface { return voidptr(s.index(slot).Generation) }
+	$if T is DeclarationSource {
+		return voidptr(s.rows.at(slot).declarations())
+	}
+	return voidptr(s.index(slot))
+}
+
+fn (s &Indexes[T]) bodies(slot int) ?BodySource {
+	$if T is BodySource {
+		return s.rows.at(slot)
+	}
+	return none
 }
 
 fn (s &Indexes[T]) variant(slot int) ?SourceFile {
@@ -48,10 +70,10 @@ fn (s &Indexes[T]) index(slot int) &Index {
 	}
 }
 
-fn (s &Indexes[T]) candidate(slot int, kind Kind) ?&Index {
+fn (s &Indexes[T]) candidate(slot int, set DeclarationSet) ?&Index {
 	$if T is DeclarationSource {
 		mut revision := s.rows.at(slot).declarations()
-		return revision.candidate(kind)
+		return revision.candidate(set)
 	} $else {
 		return s.index(slot)
 	}
@@ -60,15 +82,24 @@ fn (s &Indexes[T]) candidate(slot int, kind Kind) ?&Index {
 @[heap; noinit]
 struct DeclarationKey {}
 
+struct LookupCache {
+mut:
+	foreign    map[int]&Scope
+	equalities map[&hir.Item]OperatorCalls
+	consumers  map[int][]FileId
+	catalog    ?&TypeCatalog
+	bytes      uint
+}
+
 @[heap]
 struct WorldFacts {
+	LookupCache
 	declarations &DeclarationKey = &DeclarationKey{}
 mut:
 	names           []?&Scope
 	globals         map[int]&Scope
 	indexed_links   ?&project.ModuleImports
 	checking_bounds []hir.ItemId
-	catalog         ?&TypeCatalog
 	types           map[&hir.Item]&TypeFact
 	members         &MemberIndex = &MemberIndex{}
 }
@@ -84,8 +115,26 @@ fn (group ModuleScope) collect_globals(world &World,
 	files := world.inputs
 	for slot in group.start .. group.end {
 		if world.control.checkpoint(0) { return none }
-		index := files.candidate(slot, .global_binding) or { continue }
+		index := files.candidate(slot, .globals) or { continue }
 		scope.include_globals(index)
+	}
+}
+
+fn (group ModuleScope) exports_values(w &World) bool {
+	for slot in group.start .. group.end {
+		index := w.inputs.candidate(slot, .globals) or { continue }
+		globals := index.surface.globals
+		if globals.any(w.exports_type(index.id(it))) { return true }
+	}
+	return false
+}
+
+fn (group ModuleScope) foreign(world &World, local bool,
+	mut scope ScopeBuilder) ? {
+	for slot in group.start .. group.end {
+		if world.control.checkpoint(slot) { return none }
+		index := world.inputs.candidate(slot, .foreign) or { continue }
+		scope.foreign(index, local)
 	}
 }
 
@@ -105,6 +154,12 @@ mut:
 	slots   map[FileId]FileSlot
 	ids     []FileId
 	inputs  IndexInputs @[required]
+}
+
+pub fn (w &World) trim(limit uint) uint {
+	mut facts := w.facts
+	if facts.bytes > limit { facts.LookupCache = LookupCache{} }
+	return facts.bytes
 }
 
 pub fn (w &World) same_declarations(other &World) bool {
@@ -137,8 +192,13 @@ pub fn (w &World) header_definition(ref HeaderReference) ?DefinitionLink {
 	index := ref.index
 	w.index_scope(index)?
 	context := TypeContext.from(index, ref.owner)?
-	target := context.target(w, ref.spelling)?
-	return DefinitionLink{ref.range, target}
+	target := context.target(w, ref.site)?
+	return DefinitionLink{ref.site.selection, target}
+}
+
+fn (w &World) item(id ItemId) ?&hir.Item {
+	file := w.scope(id.file)?
+	return file.index.item(id)
 }
 
 pub fn (w &World) definition(symbol SymbolId) ?hir.DefinitionTarget {
@@ -155,15 +215,41 @@ pub fn (w &World) file_ids(module_file ?FileId) []FileId {
 
 pub fn (w &World) consumers(file FileId) []FileId {
 	input := w.slots[file] or { return [] }
-	mut modules := [input.module]
-	w.imports.extend(mut modules, .consumers)
+	mut facts := w.facts
+	if known := facts.consumers[input.module] { return known }
+	ids := w.consumer_files(input.module)
+	facts.consumers[input.module] = ids
+	facts.bytes += sizeof(int) + sizeof([]FileId)
+	if ids.len == w.ids.len { return ids }
+	facts.bytes += uint(ids.cap) * sizeof(FileId)
+	return ids
+}
+
+fn (w &World) consumer_files(root int) []FileId {
+	modules := w.imports.importers(root)
 	if modules.len == w.modules.len { return w.ids }
+	for slot in w.imports.providers {
+		if slot !in modules { continue }
+		if w.modules[slot].exports_values(w) { return w.ids }
+	}
 	mut ids := []FileId{}
 	for slot in modules {
 		group := w.modules[slot]
 		ids << w.ids[group.start..group.end]
 	}
 	return ids
+}
+
+fn (w &World) exports_type(id ItemId) bool {
+	typ := w.value_type(id, none) or { return true }
+	return typ.head !is string
+}
+
+fn (w &World) interfaces(file FileId) bool {
+	slot := w.slots[file] or { return false }
+	index := w.inputs.candidate(slot.input, .interfaces)
+	if index == none { return false }
+	return index.surface.items.any(it.kind == .interface_declaration)
 }
 
 pub fn (w &World) contains(file FileId) bool {
@@ -218,9 +304,9 @@ pub fn World.new[T](modules []Module[T], previous ?&World) !&World {
 	world.slots.reserve(u32(rows.len))
 	for group in modules { world.register(group)! }
 	prior := previous or { return world }
-	for module_id, cached in prior.facts.names {
+	for i, cached in prior.facts.names {
 		names := cached or { continue }
-		slot := world.matching_module(prior, module_id) or { continue }
+		slot := world.match_module(prior, i, .surface) or { continue }
 		world.facts.names[slot] = names
 	}
 	return world
@@ -239,21 +325,50 @@ fn (mut w World) register[T](group Module[T]) ! {
 	w.modules << ModuleScope{start, w.ids.len, group.path}
 }
 
-fn (w &World) matching_module(before &World, module_id int) ?int {
+fn (w &World) match_module(before &World, module_id int,
+	mode InputMatch) ?int {
 	prior := before.modules[module_id]
 	files := before.ids[prior.start..prior.end]
 	first := files[0] or { return none }
 	target := w.slots[first] or { return none }.module
 	group := w.modules[target]
 	if files.len != group.end - group.start { return none }
-	if prior.path.identity() != group.path.identity() { return none }
+	if mode == .revision {
+		if prior.path != group.path { return none }
+	} else if prior.path.identity() != group.path.identity() {
+		return none
+	}
 	for offset, id in files {
 		slot := w.slots[id] or { return none }
 		if slot.module != target { return none }
-		old := before.inputs.index(prior.start + offset)
-		if !old.same_declarations(w.inputs.index(slot.input)) { return none }
+		old := before.inputs.identity(prior.start + offset, mode)
+		if old != w.inputs.identity(slot.input, mode) { return none }
 	}
 	return target
+}
+
+fn (w &World) changes_since(base &World) ?DispatchDomain {
+	providers := w.imports.providers
+	if providers.len != base.imports.providers.len { return none }
+	mut changed := []int{}
+	for i, group in w.modules {
+		if group.path is string { return none }
+		if base.match_module(w, i, .revision) == none { changed << i }
+	}
+	w.imports.extend(mut changed, .consumers)
+	if changed.len == w.modules.len { return none }
+	mut files := DispatchDomain{}
+	for slot in changed {
+		group := w.modules[slot]
+		for id in w.ids[group.start..group.end] { files[id] = true }
+	}
+	before := base.container_methods()?
+	current := w.container_methods()?
+	if before.variants != current.variants { return none }
+	if current.variants.any(it.definition.id.owner.file in files) {
+		return none
+	}
+	return files
 }
 
 pub fn (w &World) import_path(file FileId, target FileId) ?string {
@@ -325,6 +440,30 @@ fn (w &World) function_override(variants []Definition) ?Definition {
 		if other < source { selected, source = next, other }
 	}
 	return selected
+}
+
+fn (w &World) foreign_symbols(module_id int) ?&Scope {
+	mut facts := w.facts
+	if names := facts.foreign[module_id] { return names }
+	mut scope := ScopeBuilder{}
+	mut modules := [module_id]
+	links := if w.modules[module_id].path is string {
+		w.indexed_links()?
+	} else {
+		&w.imports
+	}
+	links.extend(mut modules, .dependencies)
+	for slot in modules {
+		w.modules[slot].foreign(w, slot == module_id, mut scope)?
+	}
+	result := scope.finish(w)
+	facts.foreign[module_id] = result
+	facts.bytes += sizeof(Scope) + sizeof(int)
+	width := sizeof(string) + sizeof(Definition)
+	facts.bytes += uint(result.entries.len) * width
+	binding := sizeof(string) + sizeof(ModuleBinding)
+	facts.bytes += uint(result.bindings.len) * binding
+	return result
 }
 
 fn (w &World) globals(module_id int) ?&Scope {

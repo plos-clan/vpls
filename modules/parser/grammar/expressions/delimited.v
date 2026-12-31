@@ -38,40 +38,40 @@ fn (mut p Parser) argument() Dispatch {
 	return p.wrap(Node{marker, .argument}, Expression{})
 }
 
-fn (mut p Parser) index_start(marker Marker) Dispatch {
+fn (mut p Parser) index_start(index Node) Dispatch {
 	if p.current() == .range {
-		return p.index_end(marker)
+		return p.index_end(index)
 	}
 	reference := p.current() in [.ampersand, .logical_and]
 	operand := if reference { p.significant_after(p.cursor) } else { p.cursor }
 	if p.definite_type(operand) {
-		return p.then(TypeMode.normal, marker, Parser.index_type)
+		return p.then(TypeMode.normal, index, Parser.index_type)
 	}
-	return p.then(Expression{}, marker, Parser.index_end)
+	return p.then(Expression{}, index, Parser.index_end)
 }
 
-fn (mut p Parser) index_type(marker Marker) Dispatch {
-	if p.current() != .left_brace { return p.index_end(marker) }
+fn (mut p Parser) index_type(index Node) Dispatch {
+	if p.current() != .left_brace { return p.index_end(index) }
 	body := Node{p.builder.start(), .type_expression}
 	construction := Invocation[Node]{body, Parser.construction}
-	return p.then(construction, marker, Parser.index_end)
+	return p.then(construction, index, Parser.index_end)
 }
 
-fn (mut p Parser) index_end(marker Marker) Dispatch {
+fn (mut p Parser) index_end(index Node) Dispatch {
 	if p.take(.comma) {
-		return Invocation[syntax.Marker]{marker, Parser.index_start}
+		return Invocation[Node]{index, Parser.index_start}
 	}
 	if p.current() != .range {
 		p.expect(.right_bracket)
 		applied := p.current() in [.left_paren, .left_brace, .dot]
-		if applied { return p.complete(marker, .bracket_application) }
-		return p.complete(marker, .index_expression)
+		if !applied { return index.resume(mut p) }
+		return p.complete(index.marker, .bracket_application)
 	}
 	p.bump()
 	if p.current() !in [.right_bracket, .comma] {
-		return p.then(Expression{}, marker, Parser.slice_end)
+		return p.then(Expression{}, index, Parser.slice_end)
 	}
-	return p.slice_end(marker)
+	return p.slice_end(index)
 }
 
 fn (mut p Parser) string_parts(marker Marker) Dispatch {
@@ -90,10 +90,10 @@ fn (mut p Parser) string_parts(marker Marker) Dispatch {
 	return Invocation[syntax.Marker]{marker, Parser.string_parts}
 }
 
-fn (mut p Parser) slice_end(marker Marker) Dispatch {
+fn (mut p Parser) slice_end(index Node) Dispatch {
 	if p.take(.comma) {
-		return Invocation[syntax.Marker]{marker, Parser.index_start}
+		return Invocation[Node]{index, Parser.index_start}
 	}
 	p.expect(.right_bracket)
-	return p.complete(marker, .slice_expression)
+	return p.complete(index.marker, .slice_expression)
 }

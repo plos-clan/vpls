@@ -26,13 +26,13 @@ fn test_type_queries_resolve_parameters_and_all_declaration_kinds() {
 	owner := index.id(index.surface.items.len - 1)
 	context := TypeContext.from(index, owner)?
 	for name in ['Record', 'Choice', 'State', 'Reader', 'Alias'] {
-		target := context.target(world, name)?
+		target := context.target(world, id: name)?
 		span := target.selection
 		assert content[span.start..span.end] == name
 		assert target.symbol.kind == .declaration
 	}
 	for name in ['T', '@U'] {
-		target := context.target(world, name)?
+		target := context.target(world, id: name)?
 		assert target.symbol.kind == .parameter
 		assert target.symbol.owner == owner
 	}
@@ -40,7 +40,7 @@ fn test_type_queries_resolve_parameters_and_all_declaration_kinds() {
 		'uint u8 u16 u32 u64 usize f32 f64 ' +
 		'void nil none voidptr charptr byteptr'
 	for name in builtins.split(' ') {
-		assert context.target(world, name) == none
+		assert context.target(world, id: name) == none
 	}
 }
 
@@ -56,15 +56,15 @@ fn test_type_queries_respect_import_visibility_file_scope_and_prelude() {
 	owner := client.id(client.surface.items.len - 1)
 	context := TypeContext.from(client, owner)?
 	for name in ['api.Item', 'Item'] {
-		assert context.target(world, name)?.symbol.owner.file == 1
+		assert context.target(world, id: name)?.symbol.owner.file == 1
 	}
-	assert context.target(world, 'IError')?.symbol.owner.file == 4
-	assert context.target(world, 'api.Hidden') == none
+	assert context.target(world, id: 'IError')?.symbol.owner.file == 4
+	assert context.target(world, id: 'api.Hidden') == none
 	sibling_owner := sibling.id(sibling.surface.items.len - 1)
 	other := TypeContext.from(sibling, sibling_owner)?
-	assert other.target(world, 'api.Item') == none
-	assert other.target(world, 'Item') == none
-	assert other.target(world, 'IError')?.symbol.owner.file == 4
+	assert other.target(world, id: 'api.Item') == none
+	assert other.target(world, id: 'Item') == none
+	assert other.target(world, id: 'IError')?.symbol.owner.file == 4
 }
 
 fn test_type_queries_reject_ambiguous_values_and_unavailable_inputs() {
@@ -90,7 +90,7 @@ fn test_type_queries_reject_ambiguous_values_and_unavailable_inputs() {
 		'pkg.',
 	]
 	for name in names {
-		assert context.target(world, name) == none
+		assert context.target(world, id: name) == none
 	}
 }
 
@@ -107,9 +107,9 @@ fn test_local_names_shadow_builtin_types_and_module_qualifiers() {
 	]
 	world := World.new(inputs, none)!
 	context := TypeContext.from(app, app.id(app.surface.items.len - 1))?
-	assert context.target(world, 'Item')?.symbol.owner.file == 1
-	assert context.target(world, 'IError') == none
-	assert context.target(world, 'lib.Item') == none
+	assert context.target(world, id: 'Item')?.symbol.owner.file == 1
+	assert context.target(world, id: 'IError') == none
+	assert context.target(world, id: 'lib.Item') == none
 }
 
 fn test_alias_navigation_does_not_expand_cycles() {
@@ -140,7 +140,7 @@ fn test_context_inheritance_preserves_origins_and_shadowing() {
 		symbol := context.parameter(name)?
 		span := index.definition(symbol)?.selection
 		assert content[span.start..span.end].trim_string_left('@') == name
-		assert context.target(world, '@' + name)?.symbol == symbol
+		assert context.target(world, id: '@' + name)?.symbol == symbol
 	}
 }
 

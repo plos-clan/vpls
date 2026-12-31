@@ -59,12 +59,8 @@ fn (mut p Parser) typed_value(node Node) Dispatch {
 
 fn (mut p Parser) braced_expression(marker Marker) Dispatch {
 	first := p.peek()
-	next := p.significant_after(p.next)
-	query := match first {
-		.kw_if { true }
-		.identifier { p.input.kinds[next] != .colon }
-		else { false }
-	}
+	word := first == .identifier
+	query := first == .kw_if || (word && !p.map_literal_start())
 	kind := if query { Kind.query_expression } else { Kind.map_expression }
 	return p.construction(Node{marker, kind})
 }

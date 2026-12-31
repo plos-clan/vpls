@@ -2,25 +2,17 @@ module ast
 
 import modules.syntax { Element, Walk }
 
-@[noinit]
-pub struct Invocation {
-	open int
-pub:
-	callee    Element
-	arguments Walk
-}
+const callee_wrappers = [
+	syntax.Kind.group_expression,
+	.bracket_application,
+	.index_expression,
+]!
 
-pub fn Invocation.cast(node Element) ?Invocation {
-	if node.kind != .call_expression { return none }
-	callee, rest := node.split_node()?
-	open := rest.first_token()?
-	if open.token != .left_paren { return none }
-	return Invocation{open.end, callee, node.following(open)}
-}
+pub type Callee = syntax.Element
 
-pub fn (c Invocation) name() ?Element {
-	mut node := c.callee
-	for node.kind in [.group_expression, .bracket_application] {
+pub fn (callee Callee) name() ?Element {
+	mut node := Element(callee)
+	for node.kind in callee_wrappers {
 		head, _ := node.split_node()?
 		node = head
 	}
@@ -30,6 +22,22 @@ pub fn (c Invocation) name() ?Element {
 	}
 	if node.kind != .name { return none }
 	return node.children().first_token()
+}
+
+@[noinit]
+pub struct Invocation {
+	open int
+pub:
+	callee    Callee
+	arguments Walk
+}
+
+pub fn Invocation.cast(node Element) ?Invocation {
+	if node.kind != .call_expression { return none }
+	callee, rest := node.split_node()?
+	open := rest.first_token()?
+	if open.token != .left_paren { return none }
+	return Invocation{open.end, Callee(callee), node.following(open)}
 }
 
 pub fn (c Invocation) allows_shorthand() bool {

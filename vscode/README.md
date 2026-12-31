@@ -14,7 +14,7 @@ For SSH, WSL or Dev Containers, install vpls in the remote environment.
 Use **Run** or **Debug** above `main`, or **Run test** above a test function.
 Click a reference or implementation count to peek at the matching locations.
 
-Use **V: Restart Server** after rebuilding vpls and **V: Show Output** to inspect errors.
+Hover over **vpls** in the status bar for server details, controls and settings.
 
 ## Development
 

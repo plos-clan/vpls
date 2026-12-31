@@ -14,7 +14,9 @@ pub fn ItemModel.compare(left Surface, right Surface) ! {
 	if left.module_name != right.module_name { return error('module') }
 	if left.items != right.items { return error('declaration items') }
 	if left.origins != right.origins { return error('origins') }
-	if left.templates != right.templates { return error('templates') }
+	if left.has_templates != right.has_templates {
+		return error('templates')
+	}
 	if left.aliases != right.aliases { return error('import aliases') }
 	if left.selected != right.selected { return error('import selection') }
 	if left.globals != right.globals { return error('globals') }

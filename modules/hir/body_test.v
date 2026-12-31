@@ -15,6 +15,7 @@ fn (body &Body) assert_same_semantics(other &Body) {
 	assert body.references == other.references
 	assert body.inputs == other.inputs
 	assert body.scopes == other.scopes
+	assert body.joins == other.joins
 	assert body.types == other.types
 	assert body.shorthand == other.shorthand
 	assert body.captures == other.captures
@@ -150,6 +151,7 @@ fn test_body_scopes_and_qualified_references_keep_distinct_origins() {
 	names := [
 		'int',
 		'x',
+		'<',
 		'x',
 		'y',
 		'use',
@@ -160,11 +162,13 @@ fn test_body_scopes_and_qualified_references_keep_distinct_origins() {
 		'field',
 		'x',
 	]
-	receiver := body.references[7].operand(body)?.source
+	field := body.reference_sites.at(content.index('field')?)?
+	receiver := body.reference(field.id).operand(body)?.source
 	assert receiver is ValueOrigin
 	assert body.reference((receiver as ValueOrigin).reference()?).name == 'x'
 	assert body.references.map(it.name) == names
-	assert body.references[5].kind == .type_name
+	typ := body.reference_sites.at(content.index('Foo')?)?
+	assert body.reference(typ.id).kind == .type_name
 	for site in body.reference_sites.ordered {
 		found := body.reference_sites.at(site.selection.start)?
 		assert found == site
@@ -667,7 +671,8 @@ fn test_assembly_regions_ignore_selectors_aliases_and_templates() {
 		'; [named] "r" (values[index + 1]) as input\n' +
 		'; memory\n; done\n} }'
 	body := body_source(content).bodies[0]
-	assert body.references.map(it.name) == ['result', 'values', 'index']
+	expected := ['result', 'values', '[]', 'index', '+']
+	assert body.references.map(it.name) == expected
 	broken := region_source('fn f() { asm amd64 { ; =r result\n } }')
 	assert broken.bodies[0].references.len == 0
 }

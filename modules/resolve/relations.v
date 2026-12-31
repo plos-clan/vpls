@@ -1,7 +1,6 @@
 module resolve
 
 import modules.vfs { FileId }
-import modules.syntax
 import arrays
 import modules.hir { ItemId, SymbolId }
 import modules.lexer { Identifier }
@@ -15,9 +14,10 @@ pub enum HierarchyDirection {
 struct TypeCatalog {
 mut:
 	interfaces []int
-	concrete   []Nominal
+	concrete   []ValueType
 	indirect   []int
-	providers  map[string][]int
+	methods    Buckets[string, int]
+	fields     Buckets[string, int]
 }
 
 fn TypeCatalog.load(world &World) !&TypeCatalog {
@@ -31,7 +31,15 @@ fn TypeCatalog.load(world &World) !&TypeCatalog {
 	}
 	world.control.poll(0)!
 	facts.catalog = catalog
+	facts.bytes += catalog.cache_cost()
 	return catalog
+}
+
+fn (c &TypeCatalog) cache_cost() uint {
+	mut bytes := sizeof(TypeCatalog)
+	bytes += uint(c.concrete.cap) * sizeof(ValueType)
+	bytes += uint(c.interfaces.cap + c.indirect.cap) * sizeof(int)
+	return bytes + c.methods.storage_bytes() + c.fields.storage_bytes()
 }
 
 fn (mut c TypeCatalog) index(file FileScope) ! {
@@ -45,13 +53,9 @@ fn (mut c TypeCatalog) index(file FileScope) ! {
 			c.interfaces << w.member_scope(typ.owner) or { continue }
 			continue
 		}
-		provider := c.concrete.len
-		c.concrete << typ
-		if typ.kind == .alias {
-			c.indirect << provider
-			continue
-		}
-		c.index_members(file, slot, symbols.receiver_methods(&item))!
+		c.concrete << typ.template(index)
+		methods := symbols.receiver_methods(&item)
+		c.index_members(file, slot, methods)!
 	}
 }
 
@@ -59,56 +63,57 @@ fn (mut c TypeCatalog) index_members(file FileScope, slot int,
 	methods []ItemId) ! {
 	w := file.world
 	provider := c.concrete.len - 1
+	value := c.concrete[provider]
+	mut indirect := value.head.alias_owner() != none
 	index := file.index
 	for i in index.children(slot, w.control) {
 		item := &index.surface.items[i]
 		if item.modifiers.has(.conditional) { continue }
-		if item.kind == .embedded_type {
-			c.indirect << provider
-			return
-		}
+		if item.kind == .embedded_type { indirect = true }
 		if item.kind != .field_declaration { continue }
-		for name in item.names { c.providers[name] << provider }
+		for name in item.names { c.fields[name] << provider }
 	}
 	for i, method in methods {
 		w.control.poll(i)!
-		source := w.scope(method.file) or { continue }
-		decl := source.index.item(method) or { continue }
-		for name in decl.names {
-			c.providers[Identifier.unescape(name)] << provider
-		}
+		decl := w.item(method) or { continue }
+		name := decl.names[0] or { continue }
+		c.methods[Identifier.unescape(name)] << provider
 	}
+	if indirect { c.indirect << provider }
 }
 
-fn (c &TypeCatalog) candidates(contract &InterfaceContract) []int {
+fn (c &TypeCatalog) matching(member &Requirement) []int {
+	if member.kind == .field { return c.fields[member.name] }
+	return c.methods[member.name]
+}
+
+struct TypeMatches {
+	slots   []int
+	generic bool
+}
+
+fn (c &TypeCatalog) candidates(contract &InterfaceContract) TypeMatches {
 	if contract.members.len == 0 {
-		return []int{len: c.concrete.len, init: index}
+		all := []int{len: c.concrete.len, init: index}
+		return TypeMatches{ slots: all }
 	}
-	first := contract.members[0].name
-	mut direct := c.providers[first] or { return c.indirect }
-	for member in contract.members[1..] {
-		rows := c.providers[member.name] or { return c.indirect }
-		if rows.len < direct.len { direct = rows[..] }
+	mut direct := []int{}
+	mut generic := false
+	for i, member in contract.members {
+		rows := c.matching(&member)
+		if i == 0 || rows.len < direct.len { direct = rows[..] }
+		generic = generic || rows.any(c.concrete[it].arguments != none)
 	}
+	if direct.len == 0 { return TypeMatches{c.indirect, generic} }
 	mut ids := arrays.merge(direct, c.indirect)
 	deduplicate(mut ids)
-	return ids
+	return TypeMatches{ids, generic}
 }
 
 @[noinit]
 pub struct HierarchyType {
 	world &World
 	typ   Nominal
-}
-
-pub fn (root HierarchyType) implementations(method ?ItemId) ![]ItemId {
-	w := root.world
-	if root.typ.kind != .interface_type { return [] }
-	contract := w.contract(root.typ.owner, none) or {
-		w.control.poll(0)!
-		return []
-	}
-	return contract.implementations(method, [])
 }
 
 pub fn (root HierarchyType) related(direction HierarchyDirection) ![]ItemId {
@@ -129,7 +134,8 @@ fn (root HierarchyType) supertypes() ![]ItemId {
 		return parents.map(members.scopes[it.target].owner)
 	}
 	types := TypeCatalog.load(w)!
-	value := root.typ.value()
+	file := w.scope(root.typ.owner.file) or { return [] }
+	value := root.typ.template(file.index)
 	mut matches := []int{}
 	mut inherited := map[int]bool{}
 	for slot in types.interfaces {
@@ -166,7 +172,7 @@ fn (root HierarchyType) subtypes() ![]ItemId {
 		children << proof
 		results << scope.owner
 	}
-	results << contract.implementations(none, children)!
+	results << contract.direct(children)!
 	return results
 }
 
@@ -232,10 +238,9 @@ fn (check &RenameCheck) validate() ! {
 	}
 	if method != none && method.kind == .static_function { return }
 	receiver := check.receiver()!
-	kind := syntax.Kind.interface_declaration
 	for slot in 0 .. world.ids.len {
 		world.control.poll(0)!
-		decls := world.inputs.candidate(slot, kind) or { continue }
+		decls := world.inputs.candidate(slot, .interfaces) or { continue }
 		check.requirements(decls, receiver)!
 	}
 }
@@ -268,10 +273,10 @@ fn (check &RenameCheck) requirement(owner ItemId, receiver ItemId) ! {
 		return error('unresolved member receiver')
 	}
 	types := TypeCatalog.load(world)!
-	selection := ContractSelection(check.symbol)
-	for slot in types.candidates(&contract) {
+	selection := check.symbol
+	for slot in types.candidates(&contract).slots {
 		world.control.poll(0)!
-		value := types.concrete[slot].value()
+		value := types.concrete[slot]
 		if contract.implementation(value, selection) == none { continue }
 		return error('interface contracts require coordinated renames')
 	}

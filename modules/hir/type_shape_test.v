@@ -99,7 +99,7 @@ fn test_embedded_names_and_hints_preserve_terminal_source_positions() {
 		'api.Row':      'nominal'
 		'&api.Row':     'reference'
 		'&&Row':        'reference'
-		'api.Row[int]': 'unknown'
+		'api.Row[int]': 'nominal'
 	}
 	for form, head in forms {
 		content := 'struct Outer { ' + form + ' }'
@@ -113,10 +113,10 @@ fn test_embedded_names_and_hints_preserve_terminal_source_positions() {
 		origin := surface.origins[slot].selections(.declaration)[0]
 		assert origin.start == content.index('Row')?
 		assert content[origin.start..origin.end] == 'Row'
-		hint := surface.items[slot].typ[TypeHint]() or {
-			assert head == 'unknown', form
-			continue
-		}
+		hint := item.typ[TypeHint]()?
+		types := hint.arguments.terms.map(it.name)
+		applied := form.ends_with('[int]')
+		assert types == if applied { ['int'] } else { []string{} }
 		assert hint.name == 'Row'
 		assert hint.shape.head().str() == head
 	}

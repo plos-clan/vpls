@@ -2,7 +2,7 @@ module resolve
 
 import modules.ast { DeclarationKind }
 import modules.project { ResolvedModule }
-import modules.hir { SymbolId, Index, ItemId, ValueUse, ConstantType }
+import modules.hir { SymbolId, Index, ItemId, ConstantType }
 import modules.lexer { Identifier }
 import modules.sequence { SortedStrings }
 
@@ -25,7 +25,7 @@ fn Definition.collect[T](mut scope T, index &Index, slot int) {
 	item := index.surface.items[slot]
 	if item.kind == .comptime_for { scope.complete = false }
 	if item.modifiers.has(.method) { return }
-	kind := DeclarationKind.from(item.kind) or { return }
+	kind := item.declaration_kind() or { return }
 	owner := index.id(slot)
 	for ordinal, name in item.names {
 		if name == '_' || name.contains('.') { continue }
@@ -60,12 +60,39 @@ struct ModuleName {
 	visibility Visibility
 }
 
-fn (m ModuleName) member(world &World, name string) Resolution {
-	scope := world.symbols(m.slot) or { return incomplete_scope }
-	return scope.resolve(name, m.visibility)
+fn (m ModuleName) symbols(world &World) ?&Scope {
+	if m.name == 'C' { return world.foreign_symbols(m.slot) }
+	return world.symbols(m.slot)
 }
 
-pub type Resolution = Definition | ModuleName | Unresolved
+fn (m ModuleName) member(world &World, name string) Resolution {
+	scope := m.symbols(world) or { return incomplete_scope }
+	found := scope.resolve(name, m.visibility)
+	if m.name == 'C' && found == missing_name { return incomplete_scope }
+	return found
+}
+
+struct Prototypes {
+	Definition
+	targets MemberSet
+}
+
+fn Prototypes.resolve(w &World, group []Definition) ?Resolution {
+	first := group[0]
+	if first.kind != .function { return none }
+	owner := first.id.owner
+	signature := w.item(owner)?
+	if signature.kind != .foreign_function { return none }
+	if signature.modifiers.has(.conditional) { return incomplete_scope }
+	for decl in group[1..] {
+		id := decl.id.owner
+		other := w.item(id)?
+		if *signature != *other { return ambiguous_name }
+	}
+	return Prototypes{first, MemberSet(group.map(it.id))}
+}
+
+pub type Resolution = Definition | ModuleName | Prototypes | Unresolved
 
 fn (r Resolution) merge(other Resolution) Resolution {
 	if r == incomplete_scope || other == incomplete_scope {
@@ -86,6 +113,9 @@ struct ModuleBinding {
 }
 
 fn ModuleBinding.select(w &World, variants []Definition) ModuleBinding {
+	if declarations := Prototypes.resolve(w, variants) {
+		return ModuleBinding{declarations, missing_name}
+	}
 	if chosen := w.function_override(variants) {
 		inside := chosen.visible(.local)
 		outside := chosen.visible(.exported)
@@ -109,6 +139,17 @@ mut:
 fn (mut s ScopeBuilder) include_globals(index &Index) {
 	for slot in index.surface.globals {
 		Definition.collect(mut s, index, slot)
+	}
+}
+
+fn (mut s ScopeBuilder) foreign(index &Index, local bool) {
+	for slot in index.surface.foreign {
+		item := &index.surface.items[slot]
+		if !local && item.module_local() { continue }
+		kind := item.declaration_kind() or { continue }
+		name := item.identifier(0)
+		id := index.id(slot).symbol()
+		s.append(name, Definition{id, kind, item.modifiers})
 	}
 }
 
@@ -173,10 +214,11 @@ fn (s &Scope) receiver_methods(item &hir.Item) []ItemId {
 
 fn (s &Scope) declared_type(index &Index, slot int) ?Nominal {
 	item := &index.surface.items[slot]
-	kind := NominalKind.owner(item.kind)?
+	kind := NominalKind.owner(item)?
 	if item.parent >= 0 || item.names.len != 1 { return none }
 	if item.modifiers.has(.incomplete) { return none }
-	if item.parameters?.names.len != 0 { return none }
+	params := item.parameters?
+	if kind != .aggregate && params.names.len > 0 { return none }
 	name := Identifier.unescape(item.names[0])
 	decl := s.resolve(name, .local)
 	owner := index.id(slot)
@@ -208,6 +250,7 @@ fn (file FileScope) lookup(name string) Resolution {
 }
 
 fn (file FileScope) binding(name string) Resolution {
+	if name == 'C' { return ModuleName{name, file.module, .local} }
 	surface := file.index.surface
 	if !surface.imports_complete { return incomplete_scope }
 	mut selected := missing_name
@@ -220,7 +263,7 @@ fn (file FileScope) binding(name string) Resolution {
 		selected
 	}
 	found := file.select(name, imported)
-	if name in ['', '_', 'C', 'JS'] { return found }
+	if name in ['', '_', 'JS'] { return found }
 	if found is Definition && found.kind != .global { return found }
 	if found is Unresolved && found != .missing { return found }
 	mut qualifier := missing_name
@@ -249,9 +292,8 @@ fn (file FileScope) type_name(context TypeContext,
 
 fn (file FileScope) namespace(name string, types ?TypeContext) ?ModuleName {
 	surface := file.index.surface
-	if name != surface.module_name && name !in surface.aliases {
-		return none
-	}
+	local := name == 'C' || name == surface.module_name
+	if !local && name !in surface.aliases { return none }
 	if context := types {
 		if context.parameter(name) != none { return none }
 	}
@@ -298,103 +340,6 @@ fn (s FileScope) from_builtin(id ItemId) bool {
 	return owner.module == builtin
 }
 
-fn (s FileScope) project(receiver MemberReceiver,
-	use ValueUse) ?MemberReceiver {
-	w := s.world
-	if receiver is hir.Never { return receiver }
-	if receiver is CallResults {
-		if !receiver.layer.unwraps(use) { return none }
-		return MemberReceiver(CallResults{ ...receiver, layer: .nominal })
-	}
-	if receiver is ValueType {
-		if use == .function { return TypedCall{ result: receiver } }
-		return MemberReceiver(s.project_type(receiver, use)?)
-	}
-	if receiver is VariantConstructor {
-		return MemberReceiver(w.variant_projection(receiver, use)?)
-	}
-	if use in [.application, .specialize] { return receiver }
-	if receiver is TypedCall {
-		if use != .call { return none }
-		return MemberReceiver(receiver.result?)
-	}
-	if receiver is Callable {
-		if use != .call { return none }
-		return receiver.result(w)
-	}
-	typ := (receiver as TypeReceiver).ValueType
-	if use == .call { return MemberReceiver(typ) }
-	if use !in [.typed, .construct] { return none }
-	if use == .construct && !w.constructible(typ) { return none }
-	return MemberReceiver(typ)
-}
-
-fn (s FileScope) iterator_element(value ValueType) ?ValueType {
-	w := s.world
-	base := w.representation(value, .receiver)?
-	if element := base.project(.iteration) { return element }
-	lookup := s.members(value, .callee)?
-	method := lookup.find(.method, 'next').member?
-	owner := method.id.owner
-	item := w.scope(owner.file)?.index.item(owner)?
-	if item.formals.len > 0 { return none }
-	args := method.arguments
-	if args == none && item.parameters?.names.len > 0 { return none }
-	if args != none && args.types.any(it == none) { return none }
-	result := w.value_type(owner, args)?
-	return result.project(.option)
-}
-
-fn (s FileScope) project_type(value ValueType, use ValueUse) ?ValueType {
-	if use == .iteration { return s.iterator_element(value) }
-	w := s.world
-	nominal := value.nominal() or { return value.project(use) }
-	if nominal.kind != .alias || use == .address {
-		return value.project(use)
-	}
-	typ := w.representation(value, .value)?
-	indexing := use in [.index, .application, .checked_index]
-	if !indexing || typ.shape.head() != .reference {
-		return typ.project(use)
-	}
-	pointee := typ.project(.dereference)?
-	target := w.representation(pointee, .value)?
-	return match target.shape.head() {
-		.array, .fixed_array, .map { target.project(use) }
-		else { pointee }
-	}
-}
-
-fn (s FileScope) members(receiver MemberReceiver,
-	role hir.ReferenceKind) ?MemberLookup {
-	w := s.world
-	mut typ := match receiver {
-		ValueType { receiver }
-		TypeReceiver { receiver.ValueType }
-		else { return none }
-	}
-	head := typ.head
-	open := head is SymbolId && typ.shape.dereferenced().head() == .nominal
-	if open { typ = w.bound(head as SymbolId)? }
-	instance := receiver is ValueType
-	owner := if instance {
-		s.member_owner(typ)?
-	} else {
-		if typ.shape.dereferenced().head() != .nominal { return none }
-		typ.nominal()?
-	}
-	use := MemberUse.from(receiver, role, owner.kind)?
-	fields := use.access in [.initializer, .layout]
-	view := if fields { TypeView.initializer } else { .receiver }
-	mut base := w.representation(typ, view)
-	if fields && base?.nominal()?.kind != .aggregate { return none }
-	root := w.member_scope(owner.owner)?
-	promote := instance || role == .field
-	reach := if promote { MemberReach.promoted } else { .aliases }
-	if open { base = none }
-	return MemberLookup{use, w, root, s.module, typ.arguments, reach, base}
-}
-
 fn (s FileScope) member_owner(typ ValueType) ?Nominal {
 	shape := typ.shape.dereferenced().head()
 	head := typ.head
@@ -413,19 +358,11 @@ fn (s FileScope) member_owner(typ ValueType) ?Nominal {
 	return Nominal.from(found)
 }
 
-fn (s FileScope) base_scope(nominal Nominal) ?MemberBase {
-	w := s.world
-	if nominal.kind != .alias { return none }
-	typ := w.alias_type(nominal.owner, .declared)?
-	base := s.member_owner(typ)?
-	return MemberBase{w.member_scope(base.owner)?, typ.arguments}
-}
-
 fn (file FileScope) member_at(source &hir.Region,
 	offset int) ?MemberLookup {
 	body := source.enclosing(hir.Span{offset, offset})?
 	site := ReferenceCursor.at(body, offset)?
-	binder := site.binder(file, none, none)
+	binder := site.bind(file, none)
 	return binder.member(body.reference(site.id))
 }
 
@@ -442,7 +379,8 @@ fn (s FileScope) constant_type(id ItemId, init &ConstantType) ?ValueType {
 		enum_values := head as hir.EnumMembers
 		env := s.world.type_scope(id, none, .instance)?
 		value := env.resolve(enum_values.owner)?
-		members := s.members(TypeReceiver{value}, .value)?
+		scope := ReceiverScope{ FileScope: s }
+		members := scope.members(TypeReceiver{value}, .value)?
 		members.enum_type(enum_values)?
 	}
 	return ValueType{ ...typ, shape: init.shape.wrapping(typ.shape) }

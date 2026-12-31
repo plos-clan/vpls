@@ -102,7 +102,7 @@ fn (mut h InlayHints) region(region &BoundRange) ! {
 }
 
 fn (mut h InlayHints) arguments(call Invocation, region &BoundRange) {
-	name := call.name() or { return }
+	name := call.callee.name() or { return }
 	site := region.source.names.symbol_at(name.start) or { return }
 	id := site.id
 	if id.kind != .declaration { return }
@@ -192,7 +192,7 @@ fn (mut h CallHierarchy) callees(project &Project) ! {
 		use := site.body.reference(site.id)
 		if use.occurrence(site.body) != .call { continue }
 		point := site.selection
-		targets := project.members(site).symbols
+		targets := project.members(site)
 		for symbol in targets { h.record(project, symbol, point) }
 	}
 	world.control.poll(0)!

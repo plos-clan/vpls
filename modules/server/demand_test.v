@@ -1,5 +1,7 @@
 module server
 
+import json2
+import modules.task
 import modules.hir { Span }
 import modules.testkit.io { Memory, TempDir }
 import modules.testkit.protocol { SymbolModel }
@@ -717,11 +719,74 @@ fn test_idle_index_reuses_sources_and_rechecks_dirty_imports() {
 	assert SymbolModel.search(mut session, 'Other')!.len == 1
 }
 
+fn test_cross_module_search_limits_test_inputs_to_consumers() {
+	api := 'module api\npub struct Item {}\npub fn (x Item) touch() {}'
+	foreign := 'import other.api\nfn test_wrong() { api.Item{}.touch() }'
+	caller := 'import api\nfn test_call() { api.Item{}.touch() }'
+	make := 'pub fn make() api.Item { return api.Item{} }'
+	bridge := 'module bridge\nimport api\n' + make
+	indirect := 'import bridge\nfn test_call() { bridge.make().touch() }'
+	globals := 'module globals\nimport api\n__global g int'
+	mut fs := Memory.from_files({
+		'/app/v.mod':              'Module {}'
+		'/app/api/item.v':         api
+		'/app/globals/state.v':    globals
+		'/app/spec/run_test.v':    caller
+		'/app/spec/use_test.v':    indirect
+		'/app/spec/broken_test.v': ''
+		'/app/other/api/item.v':   api
+		'/app/client/run_test.v':  foreign
+		'/lib/bridge/make.v':      bridge
+	})
+	fs.failures['/app/spec/broken_test.v'] = true
+	config := BuildConfig.from_platform('linux', 'amd64')!
+	roots := [vfs.Path('/app'), vfs.Path('/lib')]
+	source := Discovery.new(fs, config, roots)!
+	provider := ObservedWorkspace{source, &WorkspaceReads{}}
+	mut session := Session.new(&Store{}, provider)
+	mut d := &session.documents
+	d.folders = WorkspaceRoots.new({
+		'file:///app': vfs.Path('/app')
+	})
+	uri := 'file:///app/api/item.v'
+	id := d.store.open(uri, 1, api)!
+	base := d.project(d.store.view(id)!)!
+	q := ProjectPosition{d, base, id, api.index('touch')?}
+	test := 'file:///app/spec/run_test.v'
+	via := 'file:///app/spec/use_test.v'
+	unrelated := 'file:///app/client/run_test.v'
+	expected := [uri, test, via]
+	for _ in 0 .. 2 {
+		hits := q.references(.all)!
+		assert hits.map(it.uri) == expected
+		assert d.store.id(unrelated) == none
+	}
+	assert provider.reads.resolved.last() == [test, via]
+	missing := 'file:///app/client/missing_test.v'
+	content := 'import unknown\nfn test_none() {}'
+	d.store.open(missing, 1, content)!
+	d.reject_change(lsp.VersionedDocument{ uri: missing })
+	assert q.references(.all)!.map(it.uri) == expected
+	d.close_file(missing)!
+	edit := Edit{ text: api + '\nfn other() {}' }
+	d.store.change(uri, 2, [edit], .utf16)!
+	updated := d.project(d.store.view(id)!)!
+	after := ProjectPosition{ ...q, project: updated }
+	assert after.references(.all)!.len == expected.len
+	assert provider.reads.files.count(it == unrelated) == 1
+	fs.contents['/app/client/run_test.v'] = caller
+	d.refresh_workspace([lsp.FileEvent{unrelated, .changed}])!
+	hits := after.references(.all)!
+	assert hits.map(it.uri) == [uri, unrelated, test, via]
+}
+
 fn test_reference_filter_rechecks_changed_and_unsaved_tests() {
 	fixture := DemandFixture.new()!
 	defer { fixture.root.remove() }
 	path := fixture.root + '/dep/extra_test.v'
 	uri := TempDir.file_uri(path)!
+	decls := 'module dep\npub struct Item {}\npub fn other() {}'
+	os.write_file(fixture.root + '/dep/item.v', decls)!
 	os.write_file(path, 'module dep')!
 	provider := ObservedWorkspace.system()!
 	mut session := Session.new(&Store{}, provider)
@@ -732,10 +797,18 @@ fn test_reference_filter_rechecks_changed_and_unsaved_tests() {
 	for _ in 0 .. 2 {
 		assert query.references(.all)!.len == 3
 	}
+	source := d.view(fixture.root.uri() + '/dep/item.v')!
+	offset := decls.index('other')?
+	second := ProjectPosition{d, d.project(source)!, source.id, offset}
+	assert second.references(.all)!.len == 1
 	assert provider.reads.files.count(it == uri) == 1
 	assert d.store.id(uri) == none
 	d.store.open(uri, 1, 'module dep')!
 	assert query.references(.all)!.len == 3
+	assert !provider.reads.resolved.any(uri in it)
+	body := 'module dep\nfn test_use(x Item) {}'
+	d.store.change(uri, 2, [Edit{ text: body }], .utf16)!
+	assert query.references(.all)!.len == 4
 	d.reject_change(lsp.VersionedDocument{ uri: uri })
 	if _ := query.references(.all) {
 		assert false
@@ -743,7 +816,6 @@ fn test_reference_filter_rechecks_changed_and_unsaved_tests() {
 		assert err.msg() == lost_document.msg()
 	}
 	d.close_file(uri)!
-	body := 'module dep\nfn test_use(x Item) {}'
 	d.store.open(uri, 1, body)!
 	assert query.references(.all)!.len == 4
 	d.close_file(uri)!
@@ -1542,5 +1614,118 @@ fn test_global_receiver_follows_the_active_program_after_entry_edits() {
 		assert target.selection.start == provider.index('tick()')?
 		uses := snapshot.references(view.id, at)
 		assert uses.in_file(view.id).items.len == 1
+	}
+}
+
+fn test_visible_lenses_isolate_errors_and_preserve_document_validity() {
+	source := [
+		'module main',
+		'pub fn exported() {}',
+		'fn helper() {}',
+		'fn main() { helper() }',
+	].join('\n')
+	caller := 'import app\nfn run() { app.exported() }'
+	files := {
+		'/app/v.mod':        'Module {}'
+		'/app/main.v':       source
+		'/app/client/use.v': caller
+	}
+	cfg := BuildConfig.from_platform('linux', 'amd64')!
+	fs := Memory.from_files(files)
+	provider := Discovery{ fs: fs, config: cfg }
+	lenses := lsp.LensOptions{ locations: 'show', run: 'run' }
+	options := protocol.ClientOptions{
+		source: provider
+		root:   'file:///app'
+		lenses: lenses
+	}
+	mut client := protocol.Client.start('utf-16', options)!
+	uri := 'file:///app/main.v'
+	other := 'file:///app/client/use.v'
+	client.open(uri, 1, source)!
+	client.open(other, 1, caller)!
+	mut d := &client.session.documents
+	d.reject_change(lsp.VersionedDocument{ uri: other })
+	doc := lsp.DocumentParams{DocumentIdentifier{uri}}
+	area := text.Range{ end: text.Position{4, 0} }
+	request := lsp.LensParams[text.Range]{doc, [area]}
+	params := json2.encode(request)
+	method := 'textDocument/codeLens'
+	rows := client.result[[]lsp.CodeLens[json2.Any]](method, params)!
+	titles := rows.map(it.command.title)
+	assert titles == ['1 reference', 'Run']
+	mut token := &task.Cancellation{}
+	token.cancel()
+	stopped := client.request(method, params, token: token)!
+	assert (stopped.outcome as rpc.RemoteError).code == -32800
+	d.reject_change(lsp.VersionedDocument{ uri: uri })
+	expired := client.request(method, params)!
+	assert (expired.outcome as rpc.RemoteError).code == -32801
+}
+
+fn test_search_tracks_relevant_edits_after_cancellation() {
+	fixture := DemandFixture.new()!
+	defer { fixture.root.remove() }
+	test := 'module dep\nfn test_use(x Item) {}'
+	os.write_file(fixture.root + '/dep/extra_test.v', test)!
+	provider := ObservedWorkspace.system()!
+	mut session := Session.new(&Store{}, provider)
+	mut d := &session.documents
+	d.folders = fixture.folders()!
+	d.store.open(fixture.uri, 1, fixture.main)!
+	other := fixture.root.uri() + '/other/item.v'
+	d.store.open(other, 1, 'module other\nstruct Other {}')!
+	q := fixture.query(mut session)!
+	target := q.target(q.site(.symbol)?)?
+	search := target.search(.uses)!
+	mut token := &task.Cancellation{}
+	token.cancel()
+	d.files.cancel_with(token)
+	if _ := search.watch(q.file, .uses) {
+		assert false
+	}
+	d.files.cancel_with(none)
+	initial := q.references(.all)!
+	assert initial.len == 4
+	provider.reads.resolved.clear()
+	change := Edit{ text: 'module other\nstruct Different {}' }
+	d.store.change(other, 2, [change], .utf16)!
+	assert q.references(.all)! == initial
+	assert provider.reads.resolved.len == 0
+	d.refresh_workspace([lsp.FileEvent{other, .changed}])!
+	assert q.references(.all)! == initial
+	assert provider.reads.resolved.len == 0
+	cold := fixture.root.uri() + '/cold_test.v'
+	d.store.set_disk(cold, 'module main')!
+	d.store.remove_disk(cold)
+	assert q.references(.all)! == initial
+	assert provider.reads.resolved.len == 0
+	add := Edit{ text: fixture.main + '\nfn more(x dep.Item) {}' }
+	d.store.change(fixture.uri, 2, [add], .utf16)!
+	updated := fixture.query(mut session)!
+	assert updated.references(.all)!.len == initial.len + 1
+	assert provider.reads.resolved.len == 0
+}
+
+fn test_search_evicts_test_inputs_and_rebuilds_references() {
+	fixture := DemandFixture.new()!
+	defer { fixture.root.remove() }
+	client := 'import dep\nfn test_use(x dep.Item) {}'
+	os.write_file(fixture.root + '/use_test.v', client)!
+	mut session := fixture.session()!
+	mut docs := &session.documents
+	docs.store.open(fixture.uri, 1, fixture.main)!
+	for limit in [u32(1), 0, 0] {
+		point := fixture.query(mut session)!
+		hits := point.references(.all)!
+		assert hits.len == 4
+		assert docs.search.builds.len > 0
+		docs.files.budget(limit)
+		docs.trim()
+		assert docs.search.files.len == 0
+		assert docs.search.builds.len == 0
+		assert docs.search.cache.cost == 0
+		uri := fixture.root.uri() + '/use_test.v'
+		assert docs.store.find(uri, .loaded) == none
 	}
 }

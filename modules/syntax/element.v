@@ -24,17 +24,6 @@ pub fn (root Element) module_identifier() ?Element {
 	return header.after(.kw_module)?.first_token()
 }
 
-pub fn (list Element) has_attribute(name string) bool {
-	mut attrs := list.children()
-	for {
-		attr := attrs.seek(.attribute) or { return false }
-		mut parts := attr.walk()
-		word := parts.token() or { continue }
-		if word.matches(name) && parts.token() == none { return true }
-	}
-	return false
-}
-
 pub fn (e Element) contains(kind Kind) bool {
 	for index in e.index .. e.limit {
 		if e.tree.entry(index).kind == kind { return true }

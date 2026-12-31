@@ -11,7 +11,7 @@ fn test_enum_initializer_names_resolve_module_values_without_member_fallback() {
 	bodies := bindings.semantics.bodies
 	assert bodies.len == 4
 	assert bodies[2].locals.len == 0
-	assert bodies[3].references.map(it.name) == ['first', 'second']
+	assert bodies[3].references.map(it.name) == ['first', 'second', '+']
 }
 
 fn test_local_enum_initializers_keep_static_boundaries() {

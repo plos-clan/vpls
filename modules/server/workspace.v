@@ -1,7 +1,6 @@
 module server
 
 import modules.analysis { Project }
-import modules.lexer { Identifier }
 import modules.lsp { FileAnchor }
 import modules.rpc { Fault }
 import modules.project {
@@ -11,7 +10,6 @@ import modules.project {
 	WorkspaceScope,
 	Membership,
 	Reachability,
-	BuildConfig,
 	Builds,
 	ModuleInputs,
 	WorkspaceGraph,
@@ -97,9 +95,13 @@ fn WorkspaceRead.open(mut documents Documents,
 		valid := cached.validate(mut d)!
 		ready := scope != .symbols || cached.scope != .dependencies
 		if valid && ready { return WorkspaceRead{d, cached, no_sources} }
-		if use_consumers { d.consumers = none }
 		changed = !use_consumers && !valid
 	}
+	if use_consumers && previous != none {
+		d.consumers = none
+		d.search.invalidate()
+	}
+	d.indexing.stage('Discovering modules')!
 	mut files := []string{}
 	if d.folders.paths.len == 0 { files = d.store.open_uris() }
 	headers := if global { ImportHeaders(&d.symbols) } else { none }
@@ -110,7 +112,12 @@ fn WorkspaceRead.open(mut documents Documents,
 		scope:       scope
 		sources:     d.files.inputs(headers)
 	}
-	input := d.workspace_source.discover(inputs)!
+	mut base := d.graph or { &empty_workspace }
+	input := if global && base.catalog != none && base.validate(mut d)! {
+		base.catalog.expand(inputs, &base.WorkspaceGraph)!
+	} else {
+		d.workspace_source.discover(inputs)!
+	}
 	graph := input.graph()
 	d.files.poll(0)!
 	if changed { d.projects.structure++ }
@@ -156,15 +163,14 @@ fn (read &WorkspaceRead) dependencies(view View) ! {
 	}
 }
 
-fn (read &WorkspaceRead) membership(uri string,
-	config ?BuildConfig) !Membership {
+fn (read &WorkspaceRead) membership(uri string) !Membership {
 	mut d := read.documents
-	if owner := read.graph.module_for(uri, config) {
+	if owner := read.graph.module_for(uri) {
 		modules := owner.select(Reachability.dependencies)!
 		inputs := read.load([modules])!
 		return read.graph.SourceSelection.membership(inputs)
 	}
-	loaded := read.discover(uri, config)!
+	loaded := read.discover(uri)!
 	membership := Membership.load(mut d.store, loaded)!
 	d.files.seed(loaded.files)
 	return membership
@@ -179,29 +185,10 @@ fn (read &WorkspaceRead) import_uri(uri string, path string) !string {
 	return owner.import_uri(path) or { return missing }
 }
 
-fn (read &WorkspaceRead) discover(uri string,
-	config ?BuildConfig) !project.Workspace {
+fn (read &WorkspaceRead) discover(uri string) !project.Workspace {
 	d := read.documents
-	input := WorkspaceInputs{
-		files:   [uri]
-		sources: d.files.inputs(none)
-		config:  config
-	}
+	input := WorkspaceInputs{ files: [uri], sources: d.files.inputs(none) }
 	return d.workspace_source.discover(input)
-}
-
-fn (read &WorkspaceRead) contains_name(uri string, name string) !bool {
-	mut d := read.documents
-	d.files.poll(0)!
-	known := d.store.find(uri, .loaded)
-	content := if id := known {
-		d.project_view(id)!.text.content
-	} else {
-		d.workspace_source.read(uri)!
-	}
-	if Identifier.find(content, name, 0) == none { return false }
-	if known == none { d.store.set_disk(uri, content)! }
-	return true
 }
 
 fn (read &WorkspaceRead) load(sets Builds) ![]ModuleInputs {

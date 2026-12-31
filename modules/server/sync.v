@@ -80,7 +80,8 @@ mut:
 	indent      IndentCursor
 	symbols     SymbolCatalog
 	imports     ImportCatalog
-	tests       TestMatches
+	indexing    IndexReporter
+	search      SearchIndex
 	folders     WorkspaceRoots
 	directories ?&project.DirectoryCache
 	publisher   ?&DiagnosticPublisher
@@ -235,7 +236,7 @@ fn (mut d Documents) save(payload Payload) ! {
 fn (mut d Documents) suspend(id FileId) {
 	d.indent = IndentCursor{}
 	d.structure = StructureReports{}
-	d.tests = TestMatches{}
+	d.search.invalidate()
 	d.tokens.remove(id)
 	if mut publisher := d.publisher { publisher.withdraw(id) }
 }
@@ -266,6 +267,7 @@ fn (mut d Documents) close_file(uri string) ! {
 	d.projects.retain_open()
 	d.imports = ImportCatalog{}
 	d.store.reset()
+	d.search = SearchIndex{}
 	version := WorkspaceVersion.of(d)
 	if mut cached := d.graph { cached.version = version }
 	if mut cached := d.consumers { cached.version = version }
@@ -320,7 +322,9 @@ fn (d &Documents) publications(at WorkspaceVersion) ?&DiagnosticPublisher {
 }
 
 fn (mut d Documents) trim() {
-	for uri in d.projects.trim() { d.store.remove_disk(uri) }
+	removed := d.projects.trim()
+	d.search.trim(d.files.cache_limit())
+	for uri in removed { d.store.remove_disk(uri) }
 }
 
 fn (mut d Documents) change_folders(payload Payload) ! {
@@ -349,6 +353,7 @@ fn (mut d Documents) invalidate_structure() {
 		d.directories = &project.DirectoryCache{ watched: d.folders.paths }
 	}
 	d.consumers = none
+	d.search = SearchIndex{}
 	d.projects.structure++
 }
 
@@ -375,15 +380,16 @@ fn (mut d Documents) refresh_workspace(events []FileEvent) ! {
 		topology = topology || (!loaded && uri in graph.files)
 	}
 	d.store.update_disk(changes)!
-	if changes.len > 0 { d.tests = TestMatches{} }
 	if topology { d.invalidate_structure() }
 	index := d.consumers or { &empty_workspace }
 	indexed := d.imports.revision > 0
 	for uri, content in changes {
 		d.symbols.remove(uri)
+		d.search.headers.delete(uri)
 		if indexed && uri.ends_with('.v') { d.imports.dirty[uri] = true }
-		if topology { continue }
-		if content == none && uri in index.files { d.consumers = none }
+		if topology || content != none { continue }
+		d.search.invalidate()
+		if uri in index.files { d.consumers = none }
 	}
 }
 

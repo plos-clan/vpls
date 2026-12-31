@@ -3,6 +3,7 @@ module resolve
 import modules.ast { FieldArgument }
 import modules.hir {
 	Compatibility,
+	ItemId,
 	ReferenceId,
 	TypeHint,
 	TypeArguments,
@@ -21,6 +22,18 @@ fn (mut b TypeBindings) unify(slot int, actual ValueType) TypeMatch {
 		return .pattern
 	}
 	return if known.same(actual) { .pattern } else { .mismatch }
+}
+
+fn (b &TypeBindings) size() ?int {
+	if b.types.len == 0 { return none }
+	mut count := 0
+	for entry in b.types {
+		value := entry?
+		if value.head is hir.SymbolId { return none }
+		count += 1 + value.shape.depth()?
+		if nested := value.arguments { count += nested.extent? }
+	}
+	return count
 }
 
 struct ArgumentPair {
@@ -46,30 +59,61 @@ fn (p ArgumentPair) compare(mut nested []ArgumentPair) Compatibility {
 	return .compatible
 }
 
+struct Expansion[T] {
+	value  T
+	parent int
+}
+
 @[heap; noinit]
-pub struct Substitution {
+struct Substitution {
 	TypeBindings
-	owner hir.ItemId
+	owner  ItemId
+	key    u64
+	extent ?int
+	proofs ?&BoundProofs
 }
 
-pub fn (s &Substitution) extent() ?int {
-	if s.types.len == 0 { return none }
-	mut size := 0
-	mut pending := []&Substitution{}
-	for {
-		args := if pending.len == 0 { s } else { pending.pop() }
-		for entry in args.types {
-			value := entry?
-			if value.head is hir.SymbolId { return none }
-			size += 1 + value.shape.depth()?
-			if nested := value.arguments { pending << nested }
-		}
-		if pending.len == 0 { break }
+fn Substitution.new(owner ItemId, bindings TypeBindings,
+	proofs ?&BoundProofs) &Substitution {
+	mut key := owner.hash()
+	for entry in bindings.types {
+		typ := entry or { continue }
+		key = typ.key(key)
 	}
-	return size
+	return &Substitution{bindings, owner, key, bindings.size(), proofs}
 }
 
-pub fn (s &Substitution) compare(other &Substitution) Compatibility {
+fn (s &Substitution) expands[T](path []Expansion[T], parent int) bool {
+	size := s.extent or { return false }
+	mut ancestor := parent
+	for ancestor >= 0 {
+		step := path[ancestor]
+		ancestor = step.parent
+		if ancestor < 0 { break }
+		last := step.value.arguments or { continue }
+		if last.extent != none && last.extent >= size { continue }
+		if !s.same_heads(last) { continue }
+		from := path[parent].value.arguments
+		prior := path[ancestor].value.arguments
+		if from == none && prior == none { return false }
+		if from != none && from.same_heads(prior) { return false }
+	}
+	return true
+}
+
+fn (s &Substitution) same_heads(prior ?&Substitution) bool {
+	base := prior or { return false }
+	if s.owner != base.owner { return false }
+	for i, arg in s.types {
+		current := arg or { return false }
+		old := base.types[i] or { return false }
+		if current.head != old.head { return false }
+		if current.shape.head() != old.shape.head() { return false }
+	}
+	return true
+}
+
+fn (s &Substitution) compare(other &Substitution) Compatibility {
 	mut pair := ArgumentPair{s, other}
 	mut nested := []ArgumentPair{}
 	for {
@@ -92,19 +136,22 @@ enum BoundCheck {
 	template
 }
 
-struct TypeEnvironment {
-	world        &World
+struct TypeInstance {
 	context      TypeContext
 	substitution ?&Substitution
-	site         ?ReferenceCursor
 	mode         BoundCheck
+}
+
+struct TypeEnvironment {
+	TypeInstance
+	world &World
+	site  ?ReferenceCursor
 }
 
 fn (env TypeEnvironment) declared(hint TypeHint) ?ValueType {
 	item := env.context.item()
-	if item.kind == .type_declaration && env.context.nearest != none {
-		return none
-	}
+	generic := env.context.nearest != none && env.substitution == none
+	if item.kind == .type_declaration && generic { return none }
 	return env.instantiate(hint)
 }
 
@@ -121,7 +168,8 @@ fn (e TypeEnvironment) apply(value ?ValueType, types []?ValueType) ?ValueType {
 	params := env.context.item().parameters?
 	if types.len == 0 || params.names.len != types.len { return none }
 	bindings := TypeBindings{types, params.names}
-	checked := env.substitute(bindings, params)?
+	record := e.site != none && e.site.body.effects != none
+	checked := env.substitute(bindings, params, record)?
 	return ValueType{ ...head, arguments: checked }
 }
 
@@ -149,9 +197,9 @@ fn (e TypeEnvironment) resolve(name hir.TypeName) ?ValueType {
 	if name.qualifier == '' && hir.TypeClass.builtin(key) != none {
 		return ValueType{ head: key, shape: name.shape }
 	}
-	if args := e.substitution {
-		owner := e.context.index.id(e.context.slot)
-		local := name.qualifier == '' && owner == args.owner
+	if name.qualifier == '' && e.substitution != none {
+		args := e.substitution
+		local := e.context.index.id(e.context.slot) == args.owner
 		slot := args.names.index(key)
 		if local && slot >= 0 { return args.apply(slot, name.shape) }
 	}
@@ -161,16 +209,23 @@ fn (e TypeEnvironment) resolve(name hir.TypeName) ?ValueType {
 		return args.apply(param.slot, name.shape)
 	}
 	file := e.world.scope(e.context.index.file)?
+	if name.qualifier == '' {
+		symbol := e.context.receiver_symbol(key, file)
+		if symbol != none { return ValueType{symbol, name.shape, none} }
+	}
 	definition := file.type_name(e.context, name)
 	if definition !is Definition { return none }
 	return ValueType{ head: Nominal.from(definition)?, shape: name.shape }
 }
 
 fn (env TypeEnvironment) substitute(bindings TypeBindings,
-	params &hir.TypeParameters) ?&Substitution {
+	params &hir.TypeParameters, record bool) ?&Substitution {
 	owner := env.context.index.id(env.context.slot)
-	args := &Substitution{bindings, owner}
-	if params.bounds.len == 0 || env.mode == .template { return args }
+	if params.bounds.len == 0 || env.mode == .template {
+		return Substitution.new(owner, bindings)
+	}
+	proofs := if record { &BoundProofs{} } else { none }
+	args := Substitution.new(owner, bindings, proofs)
 	mut facts := env.world.facts
 	if owner in facts.checking_bounds { return none }
 	facts.checking_bounds << owner
@@ -182,7 +237,7 @@ fn (env TypeEnvironment) substitute(bindings TypeBindings,
 		if value == none && env.mode != .instance { continue }
 		actual := value or { return none }
 		expected := proof.instantiate(bound)?
-		TypePair{env.world, expected, actual}.check_bound()?
+		TypePair{env.world, expected, actual}.check_bound(proofs)?
 	}
 	return args
 }
@@ -251,7 +306,8 @@ fn CallInference.resolve(binder &BodyBinder, id ReferenceId,
 	} else {
 		inference.infer(binder, id, int(unbound))?
 	}
-	args := env.substitute(inference.bindings, params)?
+	record := binder.body.effects != none
+	args := env.substitute(inference.bindings, params, record)?
 	return MemberReceiver(Callable{ ...call, arguments: args })
 }
 
@@ -267,8 +323,7 @@ fn CallInference.start(env TypeEnvironment, params &hir.TypeParameters,
 
 fn (mut i CallInference) infer(binder &BodyBinder, id ReferenceId,
 	start int) ? {
-	formula := binder.body.actuals.get(id) or { return }
-	values := binder.body.arguments(formula.range)
+	values := binder.body.call_inputs(id) or { return }
 	query := &binder.values
 	mut args := CallEvidence{ sources: values }
 	if query is &ReceiverQuery && query.focus == ?ReferenceId(id) {
@@ -312,7 +367,18 @@ fn (i &CallInference) mentions(pattern &TypeHint) bool {
 fn (mut i CallInference) unify(pattern &TypeHint, value ValueType) ? {
 	head := hir.TypeArgument{pattern.TypeName, pattern.arguments.arity}
 	mut roots := []?ValueType{cap: head.arity}
-	fit := i.match_term(head, value, mut roots)
+	mut actual := value
+	layer := pattern.shape.head()
+	if layer in [.array, .fixed_array, .map] {
+		actual = i.env.world.representation(value, .receiver)?
+	}
+	if layer == .array && actual.shape.head() == .fixed_array {
+		actual = actual.project(.slice)?
+	}
+	if layer == .reference && actual.shape.head() != .reference {
+		actual = actual.project(.address)?
+	}
+	fit := i.match_term(head, actual, mut roots)
 	if fit !in [.pattern, .exact] { return none }
 	nested := i.match_arguments(pattern.arguments, roots)
 	if nested !in [.pattern, .exact] { return none }

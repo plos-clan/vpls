@@ -198,6 +198,7 @@ mut:
 	hover_format       lsp.MarkupKind
 	token_options      lsp.TokenOptions
 	refresh            RefreshQueue
+	progress           IndexProgress
 	signature_options  lsp.SignatureOptions
 	inlay_fields       lsp.HintFields
 	format_on_save     bool
@@ -245,6 +246,7 @@ fn (mut s Session) request(request Call) !Action {
 		return Fault{.invalid_params, 'shutdown takes no parameters'}
 	}
 	if shutdown {
+		if mut out := request.output { s.progress.finish(mut out)! }
 		s.state = .shutdown
 		return Response{request.id, Payload{}}
 	}
@@ -266,8 +268,9 @@ fn (mut s Session) initialize(request Request) !Payload {
 		return Fault{.invalid_params, err.msg()}
 	}
 	s.action_options = capabilities.code_actions or { lsp.CodeActionOptions{} }
-	watch := initialized.capabilities.workspace.watched_files
-	s.watch_files = watch.dynamic_registration
+	client := initialized.capabilities
+	s.watch_files = client.workspace.watched_files.dynamic_registration
+	if client.window.work_done_progress { s.progress.state = .idle }
 	info := lsp.ServerInfo{manifest.name, manifest.version}
 	result := lsp.InitializeResult{capabilities, info}
 	s.state = .initializing
@@ -330,12 +333,14 @@ fn (mut s Session) configure(params lsp.InitializeParams) !ServerCapabilities {
 }
 
 fn (mut s Session) acknowledged(response Response) Action {
+	if s.state != .running { return Silent{} }
 	id := response.id or { return Silent{} }
 	if id !is string { return Silent{} }
+	if action := s.progress.acknowledge(id, response) { return action }
 	if id != lsp.workspace_files.id {
 		return s.refresh.acknowledge(id, response)
 	}
-	if !s.watch_files || s.state != .running { return Silent{} }
+	if !s.watch_files { return Silent{} }
 	s.watch_files = false
 	if response.outcome !is RemoteError {
 		roots := s.documents.folders.paths
@@ -381,10 +386,10 @@ fn (mut s Session) prime_workspace() ! {
 	indexer := SymbolIndexer{d.files.OutlineScanner, &read}
 	indexer.prepare()!
 	if !s.completion_options.auto_import { return }
-	open := d.store.open_files()
-	if open.len == 0 { return }
-	view := d.project_view(open.last())!
-	ExportRequest.open(mut d, view.uri)!
+	id := d.store.last_open_file() or { return }
+	d.synchronized(id)!
+	uri := d.store.uri(id)!
+	ExportRequest.open(mut d, uri)!
 }
 
 fn (mut s Session) position(params PositionParams) !DocumentPosition {

@@ -78,7 +78,7 @@ fn (mut preview RenamePreview) verify(found References) ! {
 	source := project.source(symbol.owner.file) or {
 		return error('missing declaration')
 	}
-	renamed := source.declaration(symbol.owner.ordinal, symbol.slot) or {
+	renamed := source.remap(symbol) or {
 		return error('missing renamed declaration')
 	}
 	actual := project.declaration_references(renamed.symbol)

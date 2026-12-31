@@ -5,7 +5,7 @@ import modules.project as build
 import modules.ast { ImportSummary }
 import modules.hir { Body, BodyId, Region, Span }
 import modules.parser { Parse, ParseBuffer }
-import modules.resolve { BindingFacts, RangeBindings, World }
+import modules.resolve { BindingFacts, BoundBody, RangeBindings, World }
 import modules.storage { Cache }
 import modules.task { Control }
 import modules.syntax { Element, Tree, Walk }
@@ -21,12 +21,13 @@ struct RegionMemo {
 	id    BodyId
 	owner &Regions
 mut:
-	epoch    u64
-	parsed   ?ParsedRegion
-	header   ?hir.HeaderRefs
-	prepared ?&Region
-	bound    ?&BindingFacts
-	display  ?&RangeBindings
+	epoch     u64
+	parsed    ?ParsedRegion
+	header    ?hir.HeaderRefs
+	prepared  ?&Region
+	evaluated ?&BoundBody
+	bound     ?&BindingFacts
+	display   ?&RangeBindings
 }
 
 fn (m &RegionMemo) bindings(world &World) ?RangeBindings {
@@ -42,6 +43,10 @@ fn (v &RegionMemo) cache_cost() uint {
 	if types := v.header {
 		cost += uint(types.sites.cap) * sizeof(hir.NameSite[string])
 		for site in types.sites { cost += uint(site.id.len) }
+	}
+	if evaluated := v.evaluated {
+		cost += evaluated.cache_cost()
+		if v.prepared == none { cost += evaluated.body.cache_cost() }
 	}
 	if bound := v.bound {
 		cost += sizeof(BindingFacts) + bound.cache_cost()
@@ -96,7 +101,9 @@ fn (q &Regions) bodies(epoch u64, control Control) !map[int]&Body {
 	mut previous := map[int]&Body{}
 	for _, entry in q.slots {
 		control.poll(0)!
-		if entry.value.epoch != epoch { continue }
+		memo := &entry.value
+		if memo.epoch != epoch { continue }
+		if facts := memo.evaluated { previous[int(memo.id)] = facts.body }
 		region := entry.value.prepared or { continue }
 		for body in region.bodies { previous[body.owner.ordinal] = body }
 	}

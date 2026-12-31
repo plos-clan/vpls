@@ -114,6 +114,7 @@ fn ImportRequest.open(mut documents Documents, uri string) !ImportRequest {
 fn (mut r ImportRequest) resolver() !ImportLookup {
 	if lookup := r.lookup { return lookup }
 	d := r.documents
+	d.indexing.stage('Indexing imports')!
 	inputs := d.files.inputs(r.scope)
 	lookup := d.workspace_source.imports(r.context, inputs)!
 	r.lookup = lookup

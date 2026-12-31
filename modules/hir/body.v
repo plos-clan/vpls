@@ -4,13 +4,6 @@ import arrays { stable_sort }
 import modules.sequence { partition_point }
 
 @[noinit]
-pub struct ScopeId {
-	index int @[required]
-}
-
-pub const root_scope = ScopeId{0}
-
-@[noinit]
 pub struct LocalId {
 	index int @[required]
 }
@@ -37,6 +30,14 @@ pub fn (mut i Ids[T]) next() ?T {
 	id := T{ index: i.next }
 	i.next++
 	return id
+}
+
+pub fn (i Ids[T]) taken(rest Ids[T]) Ids[T] {
+	return Ids[T]{rest.next, i.next}
+}
+
+pub fn (i Ids[T]) includes(id T) bool {
+	return id.index >= i.next && id.index < i.end
 }
 
 pub enum LocalKind as u8 {
@@ -118,6 +119,7 @@ pub:
 struct BodyDetails {
 mut:
 	scopes      LexicalScopes
+	joins       []Join
 	operands    []ExpectedType
 	projections []ValueUse
 	annotations SparseMap[ReferenceId, TypeShape]
@@ -132,6 +134,7 @@ pub:
 	actuals      SparseMap[ReferenceId, InputRange]
 	applications SparseMap[ReferenceId, TypeArguments]
 	patterns     SparseMap[ReferenceId, ReferenceUse]
+	bounds       []TypeGuard
 	types        SparseMap[LocalId, ValueOrigin]
 }
 
@@ -153,6 +156,23 @@ enum NameUse {
 	value
 }
 
+pub struct BodyEffects {
+	keys SparseMap[ReferenceId, CollectionKey]
+pub:
+	checks    []TypeCheck
+	callbacks ?&Callbacks
+}
+
+fn (e &BodyEffects) cache_cost() uint {
+	mut bytes := sizeof(BodyEffects) + e.keys.cost()
+	bytes += uint(e.checks.cap) * sizeof(TypeCheck)
+	table := e.callbacks or { return bytes }
+	bytes += sizeof(Callbacks)
+	bytes += uint(table.keys.len) * (sizeof(string) + sizeof(int))
+	bytes += uint(table.entries.cap) * sizeof(ReferenceId)
+	return bytes + uint(table.unresolved.cap) * sizeof(CallbackEntry)
+}
+
 @[heap; noinit]
 pub struct Body {
 	BodyDetails
@@ -164,6 +184,7 @@ pub:
 	range           Span
 	inputs          BodyInputs
 	shorthand       []ReferenceId
+	effects         ?&BodyEffects
 }
 
 fn (mut body Body) bind_captures() {
@@ -183,6 +204,7 @@ pub fn (b &Body) cache_cost() uint {
 	bytes += uint(b.names.cap) * sizeof(ScopedLocal)
 	bytes += uint(b.inputs.words.cap) * sizeof(InputWord)
 	bytes += uint(b.scopes.cap) * sizeof(LexicalScope)
+	bytes += uint(b.joins.cap) * sizeof(Join)
 	bytes += uint(b.references.cap) * sizeof(Reference)
 	bytes += uint(b.operands.cap) * sizeof(ExpectedType)
 	bytes += uint(b.evidence.cap) * sizeof(ValueInput)
@@ -192,6 +214,10 @@ pub fn (b &Body) cache_cost() uint {
 	bytes += b.signatures.cost() + b.annotations.cost()
 	bytes += b.actuals.cost() + uint(b.operations.cap) * sizeof(Operation)
 	bytes += b.patterns.cost() + b.applications.cost()
+	bytes += uint(b.bounds.cap) * sizeof(TypeGuard)
+	if effects := b.effects {
+		bytes += effects.cache_cost()
+	}
 	for entry in b.applications.entries {
 		bytes += uint(entry.value.terms.cap) * sizeof(TypeArgument)
 	}
@@ -218,6 +244,12 @@ pub fn (b &Body) bind_arguments[T](mut resolver T) &Body {
 	return &view
 }
 
+pub fn (b &Body) key(id ReferenceId) CollectionKey {
+	b.applications.get(id) or { return KeyForm.direct }
+	effects := b.effects or { return KeyForm.dynamic }
+	return effects.keys.get(id) or { KeyForm.dynamic }
+}
+
 pub fn (b &Body) local(id LocalId) Local {
 	return b.locals[id.index]
 }
@@ -226,13 +258,30 @@ pub fn (b &Body) reference(id ReferenceId) Reference {
 	return b.references[id.index]
 }
 
-pub fn (b &Body) contains(outer ScopeId, inner ScopeId) bool {
-	parent := b.scopes[outer.index].interval
-	return parent.contains(b.scopes[inner.index].interval)
+pub fn (b &Body) reference_range(id ReferenceId) ?Span {
+	ref := b.reference(id)
+	if ref.kind != .element_call { return b.reference_sites.selection(id) }
+	callee := ReferenceId{ref.slot}
+	return b.reference_sites.selection(callee)
+}
+
+pub fn (b &Body) specializes(item &Item) bool {
+	return item.is_template() || b.locals.any(it.kind == .reflection)
 }
 
 pub fn (b &Body) uses() Ids[ReferenceId] {
 	return Ids[ReferenceId]{ end: b.references.len }
+}
+
+pub fn (b &Body) split_scope(scope ScopeId,
+	mut refs Ids[ReferenceId]) Ids[ReferenceId] {
+	start := refs.next
+	for refs.next < refs.end {
+		child := b.references[refs.next]
+		if !b.contains(scope, child.scope) { break }
+		refs.next++
+	}
+	return Ids[ReferenceId]{refs.next, start}
 }
 
 pub fn (b &Body) declarations() Ids[LocalId] {
@@ -250,7 +299,13 @@ pub fn Body.at(bodies []&Body, id ItemId) ?&Body {
 }
 
 pub fn (b &Body) projections(origin ValueOrigin) []ValueUse {
-	return b.projections[origin.start..origin.end]
+	uses := b.projections[origin.start..origin.end]
+	if uses.len == 0 || uses[0] != .dereference { return uses }
+	root := origin.reference() or { return uses }
+	id := b.resolve(root) or { return uses }
+	local := b.local(id)
+	input := local.kind in [.receiver, .parameter]
+	return if input && local.mutable { uses[1..] } else { uses }
 }
 
 pub fn (body &Body) original(id LocalId) ?LocalId {
@@ -275,6 +330,10 @@ pub fn (body &Body) names_at(id ReferenceId) NameScope {
 	return NameScope{body, ref.scope, id.index, use}
 }
 
+pub fn (b &Body) branch(id ReferenceId) BranchTest {
+	return b.operations[b.reference(id).slot] as BranchTest
+}
+
 pub fn (body &Body) formula(id ReferenceId) ?Formula {
 	ref := body.references[id.index] or { return none }
 	if ref.kind != .computed { return none }
@@ -288,11 +347,33 @@ pub fn (body &Body) argument_names(id ReferenceId) ?NameScope {
 	return NameScope{body, inputs.scope, id.index, .value}
 }
 
+fn (body &Body) value_binding(id ReferenceId) ?LocalId {
+	local := body.resolve(id)?
+	if body.local(local).kind == .type_parameter { return none }
+	return local
+}
+
 pub fn (body &Body) resolve(id ReferenceId) ?LocalId {
 	ref := body.reference(id)
 	if !ref.unqualified() { return none }
 	names := body.names_at(id)
 	return names.binding(names.visible(ref.name)?)
+}
+
+pub fn (b &Body) binding(ref ReferenceId) ?(int, ReferenceId) {
+	local := b.original(b.resolve(ref)?)?
+	source := b.types.get(local)?.reference()?
+	if source.index >= ref.index { return none }
+	return local.index, source
+}
+
+pub fn (b &Body) origin(id ReferenceId) ReferenceId {
+	mut ref := id
+	for {
+		_, parent := b.binding(ref) or { break }
+		ref = parent
+	}
+	return ref
 }
 
 pub fn (body &Body) definition_at(offset int) ?LocalMatch {
@@ -305,6 +386,10 @@ pub fn (body &Body) definition_at(offset int) ?LocalMatch {
 	if body.local(original).kind == .pattern { return none }
 	local := LocalSource{body, original}
 	return local.at(site.selection)
+}
+
+pub fn (b &Body) call_inputs(id ReferenceId) ?[]ValueInput {
+	return b.arguments(b.actuals.get(id)?.range)
 }
 
 pub fn (b &Body) arguments(range Span) []ValueInput {

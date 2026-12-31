@@ -202,6 +202,7 @@ fn (a WorkspaceAction) enabled(state DocumentState) bool {
 }
 
 enum NavigationCheck {
+	implementation
 	definition
 	references
 }

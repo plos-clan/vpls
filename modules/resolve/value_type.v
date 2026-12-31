@@ -1,5 +1,6 @@
 module resolve
 
+import hash { wyhash64_c }
 import strings
 import modules.hir {
 	TypeClass,
@@ -13,7 +14,6 @@ import modules.hir {
 	Compatibility,
 }
 import modules.vfs { FileId }
-import modules.syntax { Kind }
 import modules.ast { DeclarationKind }
 
 enum NominalKind as u8 {
@@ -24,9 +24,8 @@ enum NominalKind as u8 {
 	interface_type
 }
 
-fn NominalKind.owner(kind Kind) ?NominalKind {
-	if kind in [.foreign_struct, .foreign_union] { return none }
-	return NominalKind.from(DeclarationKind.from(kind)?)
+fn NominalKind.owner(item &hir.Item) ?NominalKind {
+	return NominalKind.from(item.declaration_kind()?)
 }
 
 fn NominalKind.from(declaration DeclarationKind) ?NominalKind {
@@ -45,8 +44,7 @@ struct TypeReceiver {
 }
 
 @[noinit]
-pub struct Callable {
-pub:
+struct Callable {
 	owner     ItemId
 	arguments ?&Substitution
 	unbound   bool
@@ -65,7 +63,8 @@ fn (c Callable) result(world &World) ?MemberReceiver {
 	if typ := world.value_type(c.owner, args) { return MemberReceiver(typ) }
 	env := world.type_scope(c.owner, args, .instance)?
 	types := env.context.item().typ[ResultTypes]()?
-	return MemberReceiver(CallResults{env, types, types.layer})
+	tuple := CallResults{env.TypeInstance, types, types.layer}
+	return MemberReceiver(tuple)
 }
 
 enum ParameterPresence {
@@ -111,36 +110,38 @@ struct VariantConstructor {
 	Callable
 }
 
-enum CallInput as u8 {
+enum CallForm as u8 {
 	unknown
 	empty
 	value
-	predicate
 	comparison
-	integer
 }
+
+type CallInput = CallForm | ValueType
 
 struct TypedCall {
 	result ?ValueType
 	method ?Callable
-	input  CallInput
+	input  CallInput = CallForm.unknown
 }
 
 struct CallResults {
-	env   TypeEnvironment
+	TypeInstance
 	types &hir.ResultTypes
 	layer hir.LayerKind
 }
 
-fn (r CallResults) same(other CallResults) bool {
+fn (r CallResults) same(other CallResults, world &World) bool {
 	arity := r.types.parts.len
 	if r.layer != other.layer || arity != other.types.parts.len { return false }
-	plain := r.env.substitution == none && other.env.substitution == none
+	plain := r.substitution == none && other.substitution == none
 	if plain && voidptr(r.types) == voidptr(other.types) { return true }
+	expected := TypeEnvironment{r.TypeInstance, world, none}
+	found := TypeEnvironment{other.TypeInstance, world, none}
 	for i, part in r.types.parts {
-		if r.env.world.control.checkpoint(i) { return false }
+		if world.control.checkpoint(i) { return false }
 		actual := other.types.parts[i]
-		r.env.check_hint(part, other.env, actual) or { return false }
+		expected.check_hint(part, found, actual) or { return false }
 	}
 	return true
 }
@@ -151,7 +152,18 @@ type MemberReceiver = Callable
 	| ValueType
 	| TypeReceiver
 	| VariantConstructor
+	| ReflectedField
+	| bool
+	| hir.TypeChoices
 	| hir.Never
+
+fn (r MemberReceiver) subject_type() ?ValueType {
+	return match r {
+		TypeReceiver { r.ValueType }
+		ValueType { r }
+		else { none }
+	}
+}
 
 fn (r MemberReceiver) callable() ?Callable {
 	return match r {
@@ -161,10 +173,16 @@ fn (r MemberReceiver) callable() ?Callable {
 	}
 }
 
-fn (r MemberReceiver) agrees(other MemberReceiver) bool {
+fn (r MemberReceiver) instance(kind hir.ReferenceKind) ?&Substitution {
+	if r is TypeReceiver { return r.arguments }
+	if kind != .callee { return none }
+	return r.callable()?.arguments
+}
+
+fn (r MemberReceiver) agrees(other MemberReceiver, w &World) bool {
 	return match r {
 		ValueType { other is ValueType && r.same(other) }
-		CallResults { other is CallResults && r.same(other) }
+		CallResults { other is CallResults && r.same(other, w) }
 		else { false }
 	}
 }
@@ -172,9 +190,10 @@ fn (r MemberReceiver) agrees(other MemberReceiver) bool {
 fn (call MemberReceiver) arity_violation(world &World, count int) ?int {
 	if call is TypedCall {
 		input := call.input
-		if input == .unknown { return none }
-		optional := input == .comparison && count == 0
-		expected := int(input != .empty && !optional)
+		form := if input is CallForm { input } else { CallForm.value }
+		if form == .unknown { return none }
+		optional := form == .comparison && count == 0
+		expected := int(form != .empty && !optional)
 		return if count == expected { none } else { expected }
 	}
 	if call !is Callable { return none }
@@ -208,6 +227,20 @@ fn Nominal.from(definition Definition) ?Nominal {
 
 fn (n Nominal) value() ValueType {
 	return ValueType{ head: n, shape: hir.nominal_shape }
+}
+
+fn (n Nominal) template(index &hir.Index) ValueType {
+	value := n.value()
+	item := index.item(n.owner) or { return value }
+	params := item.parameters or { return value }
+	if params.names.len == 0 { return value }
+	mut types := []?ValueType{cap: params.names.len}
+	for slot in 0 .. params.names.len {
+		id := index.parameter(n.owner, slot) or { return value }
+		types << ValueType{ head: id, shape: hir.nominal_shape }
+	}
+	args := Substitution.new(n.owner, TypeBindings{types, params.names})
+	return ValueType{ ...value, arguments: args }
 }
 
 type TypeHead = Nominal | hir.SymbolId | string
@@ -245,6 +278,15 @@ fn ValueType.literal(literal hir.Literal) ValueType {
 	return ValueType{ head: typ.name, shape: typ.shape }
 }
 
+fn (v ValueType) key(seed u64) u64 {
+	mut key := wyhash64_c(seed, u64(v.shape.head()))
+	if args := v.arguments { key = wyhash64_c(key, args.key) }
+	head := v.head
+	if head is string { return hash.sum64_string(head, key) }
+	symbol := head.symbol() or { return key }
+	return wyhash64_c(key, symbol.owner.hash() + u64(symbol.slot))
+}
+
 fn (typ ValueType) value_class() TypeClass {
 	layer := typ.shape.head()
 	match layer {
@@ -265,6 +307,23 @@ fn (typ ValueType) value_class() TypeClass {
 		.aggregate { TypeClass.aggregate }
 		.enumeration { .enumeration }
 		else { .opaque }
+	}
+}
+
+fn (v ValueType) in_group(pattern string) ?bool {
+	layer := v.shape.head()
+	return match pattern {
+		'\$array' { layer in [.array, .fixed_array] }
+		'\$array_dynamic' { layer == .array }
+		'\$array_fixed' { layer == .fixed_array }
+		'\$map' { layer == .map }
+		'\$pointer' { layer == .reference }
+		'\$option' { layer == .optional }
+		'\$struct' { v.value_class() == .aggregate }
+		'\$enum' { v.value_class() == .enumeration }
+		'\$string' { v.value_class() == .text }
+		'\$float' { v.value_class() == .floating }
+		else { none }
 	}
 }
 
@@ -303,33 +362,38 @@ fn (first ValueType) operation(op hir.Operation, arity int) ?ValueType {
 	if op is hir.TypeLayer {
 		return ValueType{ ...first, shape: first.shape.prepend(op, 1) }
 	}
-	operator := op as hir.Operator
 	if arity != 2 || first.shape.head() != .nominal { return none }
-	name := first.head
-	if name !is string { return none }
-	kind := TypeClass.builtin(name) or { return none }
+	kind := first.value_class()
+	if op is hir.Operator {
+		if op != .integral { return none }
+		return if kind in [.integer, .enumeration] { first } else { none }
+	}
+	if first.head !is string { return none }
 	number := kind in [.integer, .floating]
-	valid := match operator {
-		.add { number || kind == .text }
-		.arithmetic { number }
-		.integral { kind == .integer }
+	valid := match op as hir.Infix {
+		'+' { number || kind == .text }
+		'-', '*', '/', '**' { number }
+		'%' { kind == .integer }
+		'==', '<' { return bool_type }
 		else { false }
 	}
 	return if valid { first } else { none }
 }
 
 fn (v ValueType) map_call(name string, method ?Callable) ?TypedCall {
-	if name in ['clone', 'move'] { return TypedCall{v, method, .empty} }
+	if name in ['clone', 'move'] {
+		return TypedCall{v, method, CallForm.empty}
+	}
 	if name !in ['keys', 'values'] { return none }
 	mut element := v.project(.index)?
 	if name == 'keys' {
 		key := v.shape.map_key()
-		if key == none { return TypedCall{none, method, .empty} }
+		if key == none { return TypedCall{none, method, CallForm.empty} }
 		element = ValueType{key, hir.nominal_shape, none}
 	}
 	shape := element.shape.prepend(hir.LayerKind.array, 1)
 	result := ValueType{ ...element, shape: shape }
-	return TypedCall{result, method, .empty}
+	return TypedCall{result, method, CallForm.empty}
 }
 
 @[heap]
@@ -442,7 +506,7 @@ pub fn (kind BodyType) at(bound &SourceBindings,
 	file := bound.world.index_scope(bound.semantics.index)?
 	lookup := file.member_at(bound.semantics, link.source.start)?
 	owner := link.target.symbol.owner
-	typ := bound.world.value_type(owner, lookup.arguments?)?
+	typ := bound.world.value_type(owner, lookup.root?.arguments?)?
 	return bound.world.definition(typ.head.symbol()?)
 }
 
@@ -456,7 +520,7 @@ pub fn (w &World) type_destination(target DefinitionTarget) ?TypeDestination {
 	if symbol.kind == .parameter { return target }
 	file := w.scope(symbol.owner.file)?
 	item := file.index.item(symbol.owner)?
-	if NominalKind.owner(item.kind) != none { return target }
+	if NominalKind.owner(item) != none { return target }
 	if item.kind == .sum_variant {
 		parent := file.index.id(item.parent)
 		return TypeDestination(w.definition(parent.symbol())?)

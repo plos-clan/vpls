@@ -262,3 +262,29 @@ fn test_anonymous_aggregate_members_never_enter_the_module_namespace() {
 	world := World.new([Module[&hir.Index]{'app', [index]}], none)!
 	assert world.lookup(FileId(1), 'hidden') == missing_name
 }
+
+fn test_lookup_budget_reclaims_derived_data_only() {
+	text := 'struct Point {}\nfn C.puts(s &char) int'
+	idx := indexed(1, text)
+	group := Module[&Index]{'app', [idx]}
+	w := World.new([group], none)!
+	base := w.facts.declarations
+	scope := ReceiverScope{ FileScope: w.scope(idx.file)? }
+	for _ in 0 .. 2 {
+		assert w.consumers(idx.file) == [idx.file]
+		assert w.lookup(idx.file, 'puts', 'C') is Definition
+		types := TypeCatalog.load(w)!
+		assert types.concrete.len == 1
+		assert Equality.resolve(scope, types.concrete[0]) == none
+		assert w.facts.equalities.len == 1
+		cost := w.trim(max_u32)
+		assert cost > 0
+		assert w.trim(cost) == cost
+		assert w.trim(cost - 1) == 0
+		assert w.facts.consumers.len == 0
+		assert w.facts.foreign.len == 0
+		assert w.facts.equalities.len == 0
+		assert w.facts.catalog == none
+		assert voidptr(w.facts.declarations) == voidptr(base)
+	}
+}

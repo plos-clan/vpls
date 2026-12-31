@@ -4,6 +4,9 @@ import modules.lexer { Identifier }
 import modules.text { Replacement }
 import modules.project { Module }
 import modules.resolve {
+	DispatchIndex,
+	FileDispatch,
+	ProviderQuery,
 	HierarchyType,
 	RenameCheck,
 	MemberSite,
@@ -24,10 +27,10 @@ pub type DefinitionSite = hir.DefinitionLink | resolve.MemberSite
 
 @[noinit]
 pub struct ImplementationQuery {
-	owner  ItemId
-	method ?ItemId
+	Declaration
 pub:
-	source Span
+	owner        ItemId
+	origin_range Span
 }
 
 pub struct TypeDeclaration {
@@ -41,7 +44,7 @@ mut:
 	world       &World
 	occurrences ?ReferenceMemo
 	file_colors ?FileColors
-	instances   InstanceCache
+	dispatches  &DispatchIndex = &DispatchIndex{}
 pub:
 	revision        u64
 	declarations_at u64
@@ -94,7 +97,7 @@ pub fn (p &Project) refresh(revision u64, sources []Source) !&Project {
 		world:       world
 		revision:    revision
 		occurrences: p.reference_changes(sources)
-		instances:   InstanceCache{}
+		dispatches:  p.dispatches.revised(p.world, sources)
 		file_colors: none
 	}
 }
@@ -106,9 +109,7 @@ fn (p &Project) named(file FileId, alias string, name string) ?Declaration {
 }
 
 pub fn (p &Project) declared(symbol SymbolId) ?Declaration {
-	if symbol.kind != .declaration { return none }
-	source := p.source(symbol.owner.file)?
-	return Declaration.from(source, source.index().definition(symbol)?)
+	return p.source(symbol.owner.file)?.declaration(symbol)
 }
 
 pub fn (p &Project) definition_site(file FileId, offset int) ?DefinitionSite {
@@ -130,27 +131,19 @@ pub fn (p &Project) definition(file FileId, offset int) ?DefinitionLink {
 	site := p.definition_site(file, offset)?
 	if site is DefinitionLink { return site }
 	member := site as MemberSite
-	targets := p.members(member).symbols
+	targets := p.members(member)
 	if targets.len != 1 { return none }
 	target := p.world.definition(targets[0])?
 	return DefinitionLink{member.selection, target}
 }
 
-pub fn (p &Project) members(member MemberSite) MemberBinding {
-	empty := MemberBinding{}
-	owner := p.declared(member.body.owner.symbol()) or { return empty }
-	mut binding := InstanceGraph.bindings(p, owner) or { return empty }
-	at := member.selection.start
-	if cached := binding.members[at] { return cached }
-	mut hits := []SymbolId{}
-	for i, args in binding.types {
-		if p.world.control.checkpoint(i) { return MemberBinding{} }
-		symbol := member.symbol(p.world, args) or { continue }
-		if !hits.any(it == symbol) { hits << symbol }
-	}
-	result := MemberBinding{binding.external, hits}
-	if !p.world.control.checkpoint(0) { binding.members[at] = result }
-	return result
+pub fn (p &Project) members(member MemberSite) []SymbolId {
+	if member.targets.len > 0 { return member.targets }
+	owner := member.body.owner
+	decl := p.declared(owner.symbol()) or { return [] }
+	mut query := ReferencePlan.new(decl)
+	index := query.dispatch(p) or { return [] }
+	return index.members(owner.file, member.selection.start)
 }
 
 pub fn (p &Project) hover(file FileId, offset int) ?Hover {
@@ -194,22 +187,29 @@ pub fn (p &Project) type_definition(file FileId,
 pub fn (p &Project) implementation_at(file FileId,
 	offset int) ?ImplementationQuery {
 	link := p.definition(file, offset)?
-	symbol := link.target.symbol
-	if symbol.kind != .declaration { return none }
-	index := p.source(symbol.owner.file)?.index()
-	item := index.item(symbol.owner)?
+	decl := p.declared(link.target.symbol)?
+	item := decl.item
 	if item.kind == .interface_declaration {
-		return ImplementationQuery{symbol.owner, none, link.source}
+		return ImplementationQuery{decl, decl.symbol.owner, link.source}
 	}
 	if item.kind != .interface_method || item.parent < 0 { return none }
-	parent := index.id(item.parent)
-	return ImplementationQuery{parent, symbol.owner, link.source}
+	parent := decl.source.index().id(item.parent)
+	return ImplementationQuery{decl, parent, link.source}
 }
 
-pub fn (p &Project) implementations(query ImplementationQuery) ![]ItemId {
-	p.world.control.poll(0)!
-	root := p.world.hierarchy_type(query.owner) or { return [] }
-	return root.implementations(query.method)
+pub fn (p &Project) providers(mut query ProviderQuery, test ?FileId) ! {
+	query.collect(p.world, test)!
+}
+
+pub fn (p &Project) implementations(q ImplementationQuery) ![]ItemId {
+	mut providers := ProviderQuery{ owner: q.owner }
+	providers.collect(p.world)!
+	impls := providers.finish()
+	id := q.symbol.owner
+	if !impls.generic { return impls.targets(id) }
+	mut query := ReferencePlan.new(q.Declaration)
+	active := FileDispatch.from(id, [query.dispatch(p)!])
+	return impls.targets(id, active)
 }
 
 pub fn (p &Project) type_declaration(owner ItemId) ?TypeDeclaration {
@@ -240,7 +240,7 @@ pub fn (mut p Project) references(file FileId, offset int) Occurrences {
 pub fn (mut p Project) usages(site DefinitionSite, only ?FileId) Occurrences {
 	if site is MemberSite {
 		mut uses := []Occurrence{}
-		for id in p.members(site).symbols {
+		for id in p.members(site) {
 			uses << p.declaration_references(id, only).items
 		}
 		return Occurrences.sorted(mut uses)
@@ -260,8 +260,14 @@ pub fn (mut p Project) usages(site DefinitionSite, only ?FileId) Occurrences {
 	return Occurrences.sorted(mut hits).in_file(only)
 }
 
+pub fn (p &Project) external_uses(id FileId) !resolve.ReferenceIndex {
+	source := p.source(id) or { return error('missing source') }
+	bindings := source.bind(hir.BodyId(0), p.world)!
+	return bindings.external()
+}
+
 pub fn (mut p Project) declaration_references(symbol SymbolId,
-	only ?FileId) References {
+	only ?FileId, plan ?&ReferencePlan) References {
 	memo := p.occurrences or { ReferenceMemo{ symbol: symbol } }
 	reuse := p.occurrences != none && memo.symbol == symbol
 	pending := memo.pending
@@ -278,16 +284,21 @@ pub fn (mut p Project) declaration_references(symbol SymbolId,
 		changed = memo.pending.keys()
 		entries = memo.found.items.filter(it.file !in memo.pending)
 	}
-	mut search := ReferenceSearch{ entries: entries }
+	query := NamedRegions{p, decl, decl.name()}
+	mut search := ReferenceSearch{
+		NamedRegions: query
+		entries:      entries
+		plan:         plan
+	}
 	file := symbol.owner.file
-	include := if files := changed { file in files } else { true }
-	if include {
+	if changed == none || file in changed {
 		search.entries << Occurrence{file, decl.selection, .declaration}
 	}
-	query := NamedRegions.of(p, decl)
-	query.visit(mut search, changed)
+	files := changed or { query.files() }
+	for id in files { search.scan(id, .direct) }
+	search.instances(only)
 	if p.world.control.checkpoint(0) { return References{} }
-	uses := Occurrences.sorted(mut search.entries)
+	uses := Occurrences.sorted(mut search.entries).in_file(only)
 	found := References{uses, search.dispatch}
 	if only == none { p.occurrences = ReferenceMemo{symbol, found, {}} }
 	return found
@@ -306,13 +317,13 @@ pub fn (p &Project) rename(symbol SymbolId, name Identifier) !References {
 	check := RenameCheck.new(p.world, symbol, name)!
 	found := p.declaration_references(symbol)
 	if found.dispatch.has(.shared) {
-		return error('generic member has multiple targets')
+		return error('member has multiple targets')
 	}
 	control := p.world.control
 	control.poll(0)!
 	if found.items.len == 0 { return error('no declaration occurrences') }
 	mut preview := RenamePreview{
-		NamedRegions: NamedRegions.of(p, decl)
+		NamedRegions: NamedRegions{p, decl, decl.name()}
 		RenameCheck:  check
 		expected:     []Occurrence{cap: found.items.len}
 	}

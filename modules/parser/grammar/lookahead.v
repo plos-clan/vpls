@@ -203,14 +203,20 @@ fn (mut p TokenCursor) constructor_head(open int) bool {
 	return attached && postfix && following == end + 1
 }
 
-fn (p &TokenCursor) map_literal_start() bool {
-	first := p.significant_after(p.cursor)
-	kind := p.input.kinds[first]
+fn (mut p TokenCursor) map_literal_start() bool {
+	kind := p.peek()
 	if kind in [.string_start, .raw_string, .number, .dot] {
 		return true
 	}
-	next := p.significant_after(first)
-	return p.input.kinds[next] == .colon
+	mut i := p.next
+	for {
+		at := p.significant_after(i)
+		op := p.input.kinds[at]
+		if op == .colon { return true }
+		if op !in [.dot, .left_paren, .left_bracket] { return false }
+		i = if op == .dot { p.significant_after(at) } else { p.paired(at) }
+	}
+	return false
 }
 
 fn (mut p TokenCursor) contextual_call() bool {

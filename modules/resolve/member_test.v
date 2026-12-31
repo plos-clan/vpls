@@ -170,6 +170,13 @@ fn test_option_guards_refine_only_reachable_reads_of_the_same_binding() {
 		' packet = right',
 		' _ = packet.value.«?»score',
 		'}',
+		'fn expressions(box ?Box) bool {',
+		' valid := box != none && box.«»score > 0',
+		' absent := box == none || box.«»score < 0',
+		' wrong := box == none && box.«?»score > 0',
+		' _ = box.«?»score',
+		' return valid && !absent && !wrong',
+		'}',
 		'fn check(box ?Box, other ?Box) {',
 		' if ((box)) != none { _ = box.«»score }',
 		' if box != none && box.«»score > 0 {',
@@ -226,6 +233,24 @@ fn test_option_guards_refine_only_reachable_reads_of_the_same_binding() {
 		'}',
 	].join('\n')
 	BindingModel.read(source, '')!
+}
+
+fn test_narrowed_sum_keeps_its_own_methods_after_variant_lookup() {
+	parts := [
+		'struct Cat {}',
+		'struct Dog {}',
+		'type Animal = Cat | Dog',
+		'fn (v Cat) «=cat»speak() {}',
+		'fn (v Animal) «=sum»speak() {}',
+		'fn (v Animal) «=»known() bool { return true }',
+		'fn use(v Animal) {',
+		' v.«sum»speak()',
+		' _ = v !is Cat || v.«»known()',
+		' if v is Cat { v.«cat»speak() }',
+		' match v { Cat { v.«»known() } Dog { v.«sum»speak() } }',
+		'}',
+	]
+	BindingModel.read(parts.join('\n'), '')!
 }
 
 fn test_parameter_and_method_receivers_bind_direct_nominal_fields() {
@@ -848,6 +873,7 @@ fn test_invalid_alias_graphs_and_preferred_methods_block_fallback() {
 	for query in queries {
 		expected[query] = -1
 	}
+	expected['number\napplied'] = library.index('number int')?
 	expected['number\nchoice'] = library.last_index('number int')?
 	BindingModel.read(content, library)!.expect(expected)
 }
@@ -1002,12 +1028,12 @@ fn test_incomplete_and_cyclic_embeddings_block_only_promoted_members() {
 	source := 'struct Leaf { number int }\n' +
 		'struct Missing { Leaf\nAbsent\n«=»own int }\n' +
 		'struct Cycle { Leaf\n&Cycle\n«=cycle»own int }\n' +
-		'struct Box[T] { number int }\n' +
+		'struct Box[T] { «=box»number T }\n' +
 		'struct Applied { Box[int] }\n' +
 		'struct Conditional { Leaf\n$if linux { Leaf } }\n' +
 		'fn f(m Missing, c Cycle, a Applied, x Conditional) {\n' +
 		'm.«?»number\nm.«»own\nc.«?»number\nc.«cycle»own\n' +
-		'a.«?»number\nx.«?»number\n}'
+		'a.«box»number\nx.«?»number\n}'
 	BindingModel.read(source, '')!
 }
 
@@ -1117,4 +1143,20 @@ fn test_missing_embedded_name_keeps_promotion_incomplete() {
 	world := World.new(inputs, none)!
 	bound := world.bind_source(source)!
 	assert bound.definition_at(content.last_index('number')?) == none
+}
+
+fn test_collection_methods_do_not_require_builtin_declarations() {
+	source := [
+		'struct Item {}',
+		'fn (a []Item) «=»first_item() {}',
+		'fn (m map[string]Item) «=»by_key() {}',
+		'fn (a [2]Item) «=»fixed() {}',
+		'fn use(a []Item, m map[string]Item, b [2]Item) {',
+		'a.«»first_item()',
+		'm.«»by_key()',
+		'b.«»fixed()',
+		'a.«?»fixed()',
+		'}',
+	].join('\n')
+	BindingModel.read(source, '')!
 }

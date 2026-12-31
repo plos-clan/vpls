@@ -33,6 +33,12 @@ pub:
 	owner ItemId @[required]
 }
 
+pub fn (a SymbolId) < (b SymbolId) bool {
+	if a.owner != b.owner { return a.owner < b.owner }
+	if a.kind != b.kind { return int(a.kind) < int(b.kind) }
+	return a.slot < b.slot
+}
+
 pub fn (id SymbolId) occurrence(body &Body, kind OccurrenceKind) ?SymbolReference {
 	if id.kind != .local { return SymbolReference{ symbol: id, kind: kind } }
 	local := LocalId{id.slot}

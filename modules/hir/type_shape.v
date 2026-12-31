@@ -2,7 +2,6 @@ module hir
 
 import modules.ast { Children }
 import modules.syntax { Element }
-import strconv
 import strings
 
 const basic_shapes = LayerKind.shapes()
@@ -122,9 +121,10 @@ fn TypeLayer.array(node Element) ?TypeLayer {
 	if size.kind != .literal { return LayerKind.fixed_array }
 	word := size.children().first_token()?
 	if word.token != .number { return LayerKind.fixed_array }
-	length := strconv.parse_int(word.borrowed_text(), 0, 64) or {
+	length := Literal.integer_value(word.borrowed_text()) or {
 		return LayerKind.fixed_array
 	}
+	if length > max_i64 { return LayerKind.fixed_array }
 	return FixedLength(length)
 }
 
@@ -178,6 +178,15 @@ pub fn (s TypeShape) depth() ?int {
 		shape = shape.drop(shape.count)
 	}
 	return depth
+}
+
+pub fn (s TypeShape) compares_values() bool {
+	mut shape := s
+	for shape.count > 0 {
+		if shape.head() in [.reference, .fallible] { return false }
+		shape = shape.drop(shape.count)
+	}
+	return true
 }
 
 pub fn (s TypeShape) dereferenced() TypeShape {

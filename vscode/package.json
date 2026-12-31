@@ -2,7 +2,7 @@
   "name": "v",
   "displayName": "V",
   "description": "V language support powered by vpls.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "wendster",
   "license": "MIT",
   "engines": { "vscode": "^1.91.0" },
@@ -99,14 +99,27 @@
     },
     "commands": [
       {
-        "command": "v.restartServer",
-        "title": "Restart Server",
+        "command": "v.showOutput",
+        "title": "Open Logs",
         "category": "V"
       },
       {
-        "command": "v.showOutput",
-        "title": "Show Output",
-        "category": "V"
+        "command": "v.startServer",
+        "title": "Start Server",
+        "category": "V",
+        "enablement": "v.serverState == Stopped || v.serverState == Failed"
+      },
+      {
+        "command": "v.stopServer",
+        "title": "Stop Server",
+        "category": "V",
+        "enablement": "v.serverState == Running"
+      },
+      {
+        "command": "v.restartServer",
+        "title": "Restart Server",
+        "category": "V",
+        "enablement": "v.serverState == Running"
       }
     ],
     "breakpoints": [{ "language": "v" }],
@@ -169,6 +182,12 @@
           "default": true,
           "scope": "window",
           "description": "Show reference counts above V declarations."
+        },
+        "v.codeLens.showZeroReferences": {
+          "type": "boolean",
+          "default": false,
+          "scope": "window",
+          "description": "Show 0 references when a declaration has no known references."
         },
         "v.codeLens.referenceKinds": {
           "type": ["array", "null"],
